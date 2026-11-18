@@ -7,7 +7,7 @@ from . import config, jira, slack, codegen
 from .state import State
 
 cfg = config.load()
-st = State(os.path.expanduser(cfg.get("db", "~/.drift-guardian/state.db")))
+st = State(os.path.expanduser(cfg.get("db", os.path.join(config.home_dir(), "state.db"))))
 app = App(token=config.env("SLACK_BOT_TOKEN"))
 
 def _proj(name): return next(p for p in cfg["projects"] if p["project"] == name)
@@ -24,7 +24,7 @@ def permanent(ack, body, client):
     st.set(fid, jira=key)
     client.chat_postMessage(channel=body["user"]["id"], text="Thanks - tracked in %s. A PR with the Terraform will follow." % key)
     try:
-        pr = codegen.open_pr(_proj(f["project"]), os.path.expanduser(cfg.get("workdir", "~/.drift-guardian/work")), f, key)
+        pr = codegen.open_pr(_proj(f["project"]), os.path.expanduser(cfg.get("workdir", os.path.join(config.home_dir(), "work"))), f, key)
     except Exception as e:
         pr = "PR generation FAILED (%s) - needs a human" % str(e)[:200]
     slack.post(config.env("SLACK_BOT_TOKEN"), cfg["devops_channel"],

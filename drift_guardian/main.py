@@ -13,7 +13,7 @@ def scan(cfg, proj, st, dry, plan_file=None, events_file=None):
     elif cfg.get("plan_source", "local") == "jenkins":
         n, _, text = jenkins.latest_plan(proj["jenkins_job_url"]); src = "jenkins#%s" % n
     else:
-        commit, text, skipped = terraform_local.plan(proj, os.path.expanduser(cfg.get("workdir", "~/.drift-guardian/work")), config.gcp_env(cfg), os.path.expanduser("~/.drift-guardian/logs")); src = "local@" + commit[:8]
+        commit, text, skipped = terraform_local.plan(proj, os.path.expanduser(cfg.get("workdir", os.path.join(config.home_dir(), "work"))), config.gcp_env(cfg), os.path.join(config.home_dir(), "logs")); src = "local@" + commit[:8]
     parsed = plan_parser.parse(text)
     print("[%s] source=%s drift=%d pending=%d" % (proj["project"], src, len(parsed["drift"]), len(parsed["pending"])))
     if skipped:   # name the gap: these were NOT checked for drift
@@ -21,10 +21,10 @@ def scan(cfg, proj, st, dry, plan_file=None, events_file=None):
         if not dry:
             slack.post(config.env("SLACK_BOT_TOKEN"), cfg["devops_channel"],
                 "*Drift scan of `%s` skipped %d unreadable resources* (stopped instance or no access): %s" % (proj["project"], len(skipped), ", ".join("`%s`" % a for a in skipped)))
-    events = json.load(open(events_file)) if events_file else auditlog.fetch(proj["project"], cfg.get("lookback_days", 7), cfg.get("gcloud_bin", "gcloud"), env=config.gcp_env(cfg))
+    events = json.load(open(events_file)) if events_file else auditlog.fetch(proj["project"], cfg.get("lookback_days", 7), config.tool(cfg, "gcloud"), env=config.gcp_env(cfg))
     items = list(parsed["drift"])
     if proj.get("tf_path") and not plan_file:   # resources created by hand never appear in the plan: use the audit log
-        blob = terraform_local.known_blob(proj, config.gcp_env(cfg), cfg.get("workdir", "~/.drift-guardian/work"))
+        blob = terraform_local.known_blob(proj, config.gcp_env(cfg), cfg.get("workdir", os.path.join(config.home_dir(), "work")))
         unmanaged = auditlog.unmanaged_creates(events, set(cfg.get("automation_principals", [])), blob)
         print("[%s] unmanaged creates found in audit log: %d" % (proj["project"], len(unmanaged)))
         items += unmanaged
@@ -62,7 +62,7 @@ def main():
     ap.add_argument("--plan-file"); ap.add_argument("--events-file")
     a = ap.parse_args()
     cfg = config.load(a.config)
-    st = State(os.path.expanduser(cfg.get("db", "~/.drift-guardian/state.db")))
+    st = State(os.path.expanduser(cfg.get("db", os.path.join(config.home_dir(), "state.db"))))
     rc = 0
     for proj in cfg["projects"]:
         if a.project and proj["project"] != a.project: continue

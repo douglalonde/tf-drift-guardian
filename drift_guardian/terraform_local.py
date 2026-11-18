@@ -1,6 +1,6 @@
 """Run checkout + init + plan locally in the app's OWN clone (never the user's working checkouts).
 Read-only toward GCP/TFE: init + plan only. Never apply."""
-import os, re, subprocess
+import os, re, shutil, subprocess
 
 def _run(cmd, cwd, env=None, timeout=1800):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
@@ -48,7 +48,7 @@ def plan(cfg_proj, workdir_root, base_env=None, log_dir=None):
     """Returns (commit, plan_text). Raises on terraform error (exit 1) so a broken plan is never read as 'no drift'.
     Two modes: `tf_path` = plan the current origin/master of the repo that holds that directory (own worktree, GCS/any backend, monorepo ok);
     `repo_url` = plan in the app's own clone. Read-only: init (only if missing) + plan -lock=false. Never apply."""
-    tf = cfg_proj.get("terraform_bin", "/opt/homebrew/bin/terraform")   # launchd PATH is minimal
+    tf = cfg_proj.get("terraform_bin") or shutil.which("terraform") or "terraform"
     if cfg_proj.get("tf_path"):
         commit, tfdir = master_tree(cfg_proj, workdir_root)
         need_init = not os.path.isdir(os.path.join(tfdir, ".terraform"))
@@ -102,11 +102,11 @@ def unreadable(out):
     return set(addrs)
 
 
-def known_blob(cfg_proj, base_env=None, workdir_root="~/.drift-guardian/work"):
+def known_blob(cfg_proj, base_env=None, workdir_root=None):
     """Lowercased text of the Terraform state plus all .tf files in the directory, to tell whether a resource name is
     already managed. Only works in tf_path mode. Raises if state cannot be read (never guess 'unmanaged')."""
-    tf = cfg_proj.get("terraform_bin", "/opt/homebrew/bin/terraform")
-    _, tfdir = master_tree(cfg_proj, workdir_root)      # the .tf files in master, matching the plan
+    tf = cfg_proj.get("terraform_bin") or shutil.which("terraform") or "terraform"
+    _, tfdir = master_tree(cfg_proj, workdir_root or os.path.join(os.environ.get("DRIFT_HOME") or os.path.expanduser("~/.drift-guardian"), "work"))      # the .tf files in master, matching the plan
     r = _run([tf, "state", "pull"], tfdir, dict(base_env or os.environ, TF_IN_AUTOMATION="1"))
     if r.returncode:
         raise RuntimeError("terraform state pull failed: " + r.stderr[-300:])

@@ -1,12 +1,9 @@
-#!/bin/zsh
-# Loads secrets from ~/.drift-guardian/env (never from the repo) then runs the app.
-#   deploy/run.sh scan [--dry-run]      scheduled scan
-#   deploy/run.sh responder             Slack button listener (long-running)
-set -a; [ -f "$HOME/.drift-guardian/env" ] && . "$HOME/.drift-guardian/env"; set +a
-export PATH=/opt/homebrew/bin:/usr/bin:/bin
-export DRIFT_CONFIG="${DRIFT_CONFIG:-$HOME/.drift-guardian/config.json}"
+#!/bin/sh
+# Optional wrapper (setup writes launchd jobs that do not need it):  deploy/run.sh scan [--dry-run] | responder
+# Secrets come from ~/.drift-guardian/env, which the app reads itself.
 cd "$(dirname "$0")/.." || exit 1
+PY=.venv/bin/python; [ -x "$PY" ] || PY=python3
 case "$1" in
-  responder) exec /usr/bin/python3 -m drift_guardian.responder ;;
-  *)         exec /usr/bin/python3 -m drift_guardian.main "$@" ;;
+  responder) exec "$PY" -m drift_guardian.responder ;;
+  *)         exec "$PY" -m drift_guardian.main "$@" ;;
 esac
