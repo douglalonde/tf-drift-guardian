@@ -1,0 +1,15 @@
+{
+  "plan_source": "local",
+  "workdir": "~/.drift-guardian/work",
+  "db": "~/.drift-guardian/state.db",
+  "lookback_days": 7,
+  "gcloud_bin": "/Users/DXL1TTE/google-cloud-sdk/bin/gcloud",
+  "devops_channel": "REPLACE_WITH_DEVOPS_CHANNEL_ID",
+  "automation_principals": ["REPLACE_WITH_TFE_RUNNER_SA@np-ca-merch.iam.gserviceaccount.com"],
+  "jira": {"base_url": "https://REPLACE.atlassian.net", "project_key": "MDP"},
+  "projects": [
+    {"project": "np-ca-merch", "scm": "bitbucket", "branch": "master",
+     "tf_path": "~/repos/merchdevops/devops-scripts/GCP/terraform/project_wide_iac/np-ca-merch",
+     "terraform_bin": "/opt/homebrew/bin/terraform"}
+  ]
+}

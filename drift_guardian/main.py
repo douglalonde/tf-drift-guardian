@@ -1,0 +1,77 @@
+"""Scheduled entry point:  python3 -m drift_guardian.main scan [--dry-run] [--plan-file F --events-file F]"""
+import argparse, json, os, sys, time
+from . import config, plan_parser, auditlog, terraform_local, jenkins, slack
+from .state import State
+
+RENAG_SECS = 3 * 86400
+
+def scan(cfg, proj, st, dry, plan_file=None, events_file=None):
+    cfg = dict(cfg, **({"gcp_credentials_file": proj["gcp_credentials_file"]} if "gcp_credentials_file" in proj else {}))
+    skipped = []
+    if plan_file:
+        text, src = open(plan_file).read(), "fixture"
+    elif cfg.get("plan_source", "local") == "jenkins":
+        n, _, text = jenkins.latest_plan(proj["jenkins_job_url"]); src = "jenkins#%s" % n
+    else:
+        commit, text, skipped = terraform_local.plan(proj, os.path.expanduser(cfg.get("workdir", "~/.drift-guardian/work")), config.gcp_env(cfg), os.path.expanduser("~/.drift-guardian/logs")); src = "local@" + commit[:8]
+    parsed = plan_parser.parse(text)
+    print("[%s] source=%s drift=%d pending=%d" % (proj["project"], src, len(parsed["drift"]), len(parsed["pending"])))
+    if skipped:   # name the gap: these were NOT checked for drift
+        print("  COVERAGE GAP: %d resources could not be refreshed and were skipped: %s" % (len(skipped), ", ".join(skipped)))
+        if not dry:
+            slack.post(config.env("SLACK_BOT_TOKEN"), cfg["devops_channel"],
+                "*Drift scan of `%s` skipped %d unreadable resources* (stopped instance or no access): %s" % (proj["project"], len(skipped), ", ".join("`%s`" % a for a in skipped)))
+    events = json.load(open(events_file)) if events_file else auditlog.fetch(proj["project"], cfg.get("lookback_days", 7), cfg.get("gcloud_bin", "gcloud"), env=config.gcp_env(cfg))
+    items = list(parsed["drift"])
+    if proj.get("tf_path") and not plan_file:   # resources created by hand never appear in the plan: use the audit log
+        blob = terraform_local.known_blob(proj, config.gcp_env(cfg), cfg.get("workdir", "~/.drift-guardian/work"))
+        unmanaged = auditlog.unmanaged_creates(events, set(cfg.get("automation_principals", [])), blob)
+        print("[%s] unmanaged creates found in audit log: %d" % (proj["project"], len(unmanaged)))
+        items += unmanaged
+    if not items:
+        return
+    ignore = set(cfg.get("automation_principals", []))
+    tok = None if dry else config.env("SLACK_BOT_TOKEN")
+    devops, unattributed = cfg["devops_channel"], []
+    for d in items:
+        d["project"] = proj["project"]; d["id"] = State.fid(proj["project"], d["address"], d["diff"])
+        actor, conf, ev = (d["actor"], d["confidence"], d["evidence"]) if d.get("actor") else auditlog.attribute(d, events, ignore)
+        d.update(actor=actor, confidence=conf, evidence=ev)
+        old = st.get(d["id"])
+        if old and old["status"] in ("permanent", "revert", "ignored", "asked"):
+            continue  # already decided, or already asked and waiting for an answer
+        st.upsert_new(d)
+        human = actor and not actor.endswith(".gserviceaccount.com")
+        print("  %s -> %s (%s)" % (d["address"], actor or "unattributed", conf))
+        if dry:
+            continue
+        if human:
+            uid = slack.user_by_email(tok, actor)
+            if uid:
+                slack.ask_owner(tok, uid, d); st.set(d["id"], actor=actor, confidence=conf, status="asked")
+                continue
+        unattributed.append(d)
+    if unattributed and not dry:
+        lines = ["*Terraform drift in `%s` with no human owner found* (SA change, no audit match, or no Slack user):" % proj["project"]]
+        lines += ["- `%s` (%s) actor=%s" % (d["address"], d["action"], d["actor"] or "unknown") for d in unattributed]
+        slack.post(tok, devops, "\n".join(lines))
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument("cmd", choices=["scan"]); ap.add_argument("--config")
+    ap.add_argument("--dry-run", action="store_true"); ap.add_argument("--project")
+    ap.add_argument("--plan-file"); ap.add_argument("--events-file")
+    a = ap.parse_args()
+    cfg = config.load(a.config)
+    st = State(os.path.expanduser(cfg.get("db", "~/.drift-guardian/state.db")))
+    rc = 0
+    for proj in cfg["projects"]:
+        if a.project and proj["project"] != a.project: continue
+        if proj.get("enabled", True) is False and not a.project:
+            print("[%s] disabled in config (enabled: false), skipped" % proj["project"]); continue
+        try: scan(cfg, proj, st, a.dry_run, a.plan_file, a.events_file)
+        except Exception as e:   # name the gap, don't route silently around it
+            print("[%s] SCAN FAILED: %s" % (proj["project"], e), file=sys.stderr); rc = 1
+    sys.exit(rc)
+
+if __name__ == "__main__":
+    main()

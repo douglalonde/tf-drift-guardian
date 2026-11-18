@@ -1,0 +1,45 @@
+// Jenkins job "tf-drift-plan": checkout + init + plan for one GCP project's Terraform repo.
+// The terraform work lives here (not on GKE, not on a laptop). The local drift-guardian app
+// only reads the archived plan.txt. This job NEVER applies.
+//
+// Create as a Pipeline job with parameters below, and a cron trigger (see triggers).
+pipeline {
+  agent any   // pin to a label that has terraform >= 1.5 and network access to terraform.homedepot.com
+  options { timeout(time: 30, unit: 'MINUTES'); disableConcurrentBuilds(); buildDiscarder(logRotator(numToKeepStr: '60')) }
+  triggers { cron('H 6,14 * * 1-5') }   // twice a weekday, adjust to taste
+  parameters {
+    string(name: 'PROJECT',  defaultValue: 'np-ca-merch', description: 'GCP project id (used as the artifact key)')
+    string(name: 'REPO_URL', defaultValue: 'https://github.com/one-thd/tfe-np-ca-merch.git')
+    string(name: 'BRANCH',   defaultValue: 'master')
+    string(name: 'TF_DIR',   defaultValue: 'core')
+  }
+  environment {
+    // Terraform >= 1.2 reads this for host terraform.homedepot.com. Use a TFE *team* token, not a person's.
+    TF_TOKEN_terraform_homedepot_com = credentials('tfe-drift-guardian-token')
+    TF_IN_AUTOMATION = '1'
+  }
+  stages {
+    stage('Checkout') {
+      steps { git url: params.REPO_URL, branch: params.BRANCH, credentialsId: 'github-readonly' }
+    }
+    stage('Init') {
+      steps { dir(params.TF_DIR) { sh 'terraform init -input=false -no-color' } }
+    }
+    stage('Plan') {
+      steps {
+        dir(params.TF_DIR) {
+          // -detailed-exitcode: 0 = clean, 2 = changes/drift, 1 = error
+          script {
+            def rc = sh(returnStatus: true, script: 'terraform plan -input=false -no-color -detailed-exitcode > ../plan.txt 2>&1')
+            writeFile file: '../plan.meta.json', text: groovy.json.JsonOutput.toJson([
+              project: params.PROJECT, exit_code: rc, commit: sh(returnStdout: true, script: 'git rev-parse HEAD').trim(),
+              build: env.BUILD_NUMBER, finished_utc: new Date().format("yyyy-MM-dd'T'HH:mm:ss'Z'", TimeZone.getTimeZone('UTC'))])
+            if (rc == 1) { error('terraform plan failed - see plan.txt') }
+            if (rc == 2) { currentBuild.result = 'UNSTABLE' }   // drift/changes found; not a failure
+          }
+        }
+      }
+    }
+  }
+  post { always { archiveArtifacts artifacts: 'plan.txt,plan.meta.json', allowEmptyArchive: true } }
+}

@@ -1,0 +1,5 @@
+[{"timestamp":"2026-11-16T15:02:11Z","protoPayload":{"methodName":"SetIamPolicy","resourceName":"projects/np-ca-merch",
+  "authenticationInfo":{"principalEmail":"jane.doe@homedepot.com"},
+  "serviceData":{"policyDelta":{"bindingDeltas":[{"action":"ADD","role":"roles/cloudsql.admin","member":"serviceAccount:sa-pricing-demand-forecast@np-ca-merch.iam.gserviceaccount.com"}]}}}},
+ {"timestamp":"2026-11-15T10:00:00Z","protoPayload":{"methodName":"v1.compute.firewalls.delete","resourceName":"projects/np-ca-merch/global/firewalls/allow-x",
+  "authenticationInfo":{"principalEmail":"tfe-runner@np-ca-merch.iam.gserviceaccount.com"}}}]

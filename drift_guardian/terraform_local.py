@@ -1,0 +1,117 @@
+"""Run checkout + init + plan locally in the app's OWN clone (never the user's working checkouts).
+Read-only toward GCP/TFE: init + plan only. Never apply."""
+import os, re, subprocess
+
+def _run(cmd, cwd, env=None, timeout=1800):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+
+def ensure_clone(repo_url, branch, dest):
+    if os.path.isdir(os.path.join(dest, ".git")):
+        for cmd in (["git", "fetch", "-q", "origin", branch], ["git", "checkout", "-q", branch],
+                    ["git", "reset", "-q", "--hard", "origin/" + branch], ["git", "clean", "-qfd"]):
+            r = _run(cmd, dest)
+            if r.returncode: raise RuntimeError("git failed: %s" % r.stderr.strip()[:300])
+    else:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        r = _run(["git", "clone", "-q", "--branch", branch, repo_url, dest], None)
+        if r.returncode: raise RuntimeError("git clone failed: %s" % r.stderr.strip()[:300])
+    return _run(["git", "rev-parse", "HEAD"], dest).stdout.strip()
+
+def master_tree(cfg_proj, workdir_root):
+    """tf_path mode: a clean, detached checkout of origin/<branch> (default master) in the app's OWN work folder, as a git worktree of
+    the repo that holds tf_path. The scan therefore always reads the current Terraform in master, whatever the person has checked out,
+    and their working copy (branch, uncommitted edits) is never touched. Returns (commit, directory of the Terraform inside it)."""
+    src = os.path.expanduser(cfg_proj["tf_path"])
+    root = _run(["git", "rev-parse", "--show-toplevel"], src)
+    if root.returncode: raise RuntimeError("tf_path is not inside a git repository: %s" % src)
+    root = root.stdout.strip(); rel = os.path.relpath(os.path.realpath(src), os.path.realpath(root))
+    branch = cfg_proj.get("branch", "master")
+    r = _run(["git", "fetch", "-q", "origin", branch], root)
+    if r.returncode: raise RuntimeError("git fetch origin %s failed (cannot confirm master is current): %s" % (branch, r.stderr.strip()[:300]))
+    wt = os.path.join(os.path.expanduser(workdir_root), "master-" + cfg_proj["project"])
+    ref = "origin/" + branch
+    if os.path.isdir(wt):
+        for cmd in (["git", "checkout", "-q", "--detach", ref], ["git", "reset", "-q", "--hard", ref], ["git", "clean", "-qfd"]):   # keeps ignored .terraform/
+            r = _run(cmd, wt)
+            if r.returncode: raise RuntimeError("git failed in %s: %s" % (wt, r.stderr.strip()[:300]))
+    else:
+        os.makedirs(os.path.dirname(wt), exist_ok=True)
+        r = _run(["git", "worktree", "add", "-q", "--detach", wt, ref], root)
+        if r.returncode: raise RuntimeError("git worktree add failed: %s" % r.stderr.strip()[:300])
+    commit = _run(["git", "rev-parse", "HEAD"], wt).stdout.strip()
+    tfdir = os.path.join(wt, rel)
+    if not os.path.isdir(tfdir): raise RuntimeError("%s does not exist in %s" % (rel, ref))
+    return commit, tfdir
+
+
+def plan(cfg_proj, workdir_root, base_env=None, log_dir=None):
+    """Returns (commit, plan_text). Raises on terraform error (exit 1) so a broken plan is never read as 'no drift'.
+    Two modes: `tf_path` = plan the current origin/master of the repo that holds that directory (own worktree, GCS/any backend, monorepo ok);
+    `repo_url` = plan in the app's own clone. Read-only: init (only if missing) + plan -lock=false. Never apply."""
+    tf = cfg_proj.get("terraform_bin", "/opt/homebrew/bin/terraform")   # launchd PATH is minimal
+    if cfg_proj.get("tf_path"):
+        commit, tfdir = master_tree(cfg_proj, workdir_root)
+        need_init = not os.path.isdir(os.path.join(tfdir, ".terraform"))
+    else:
+        dest = os.path.join(workdir_root, cfg_proj["project"])
+        commit = ensure_clone(cfg_proj["repo_url"], cfg_proj.get("branch", "master"), dest)
+        tfdir = os.path.join(dest, cfg_proj.get("tf_dir", "core")); need_init = True
+    env = dict(base_env or os.environ, TF_IN_AUTOMATION="1")
+    if need_init:
+        r = _run([tf, "init", "-input=false", "-no-color"], tfdir, env)
+        if r.returncode:
+            raise RuntimeError("terraform init failed (expired gcloud ADC? `gcloud auth application-default login`; "
+                               "TFE? `terraform login`): " + r.stdout[-400:] + r.stderr[-400:])
+    # -lock=false: a scheduled read must not block (or be blocked by) a human apply on the same state
+    args = [tf, "plan", "-input=false", "-no-color", "-detailed-exitcode", "-lock=false"]
+    r = _run(args, tfdir, env)
+    skipped = []
+    if r.returncode == 1:
+        out = r.stdout + r.stderr
+        bad = unreadable(out)
+        if bad is not None:   # every error was a tolerated per-resource refresh failure -> retry without those
+            st = _run([tf, "state", "list"], tfdir, env)
+            if st.returncode == 0:
+                keep = [a for a in st.stdout.split() if not any(a == b or a.startswith(b + "[") for b in bad)]
+                skipped = sorted(bad)
+                r = _run(args + ["-target=" + a for a in keep], tfdir, env)
+                out = r.stdout + r.stderr
+        if r.returncode == 1:
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+                open(os.path.join(log_dir, "last-failed-plan-%s.txt" % cfg_proj["project"]), "w").write(out)
+            raise RuntimeError("terraform plan failed: " + out[-600:])
+    return commit, r.stdout, skipped   # rc 0 = clean, 2 = changes/drift
+
+TOLERATED = ("instance is not running", "notAuthorized")
+
+def unreadable(out):
+    """Addresses whose refresh failed, but ONLY if every error in the output is a tolerated per-resource read failure.
+    Returns None if any other kind of error is present (then the scan must fail, not skip)."""
+    blocks = re.split(r"(?m)^[^\n]*Error: ", out)[1:]
+    if not blocks:
+        return None
+    addrs = []
+    for b in blocks:
+        if not any(t in b.split("\n\n")[0] for t in TOLERATED):
+            return None
+        m = re.search(r"\bwith (\S+),", b)
+        if not m:
+            return None
+        addrs.append(m.group(1))
+    return set(addrs)
+
+
+def known_blob(cfg_proj, base_env=None, workdir_root="~/.drift-guardian/work"):
+    """Lowercased text of the Terraform state plus all .tf files in the directory, to tell whether a resource name is
+    already managed. Only works in tf_path mode. Raises if state cannot be read (never guess 'unmanaged')."""
+    tf = cfg_proj.get("terraform_bin", "/opt/homebrew/bin/terraform")
+    _, tfdir = master_tree(cfg_proj, workdir_root)      # the .tf files in master, matching the plan
+    r = _run([tf, "state", "pull"], tfdir, dict(base_env or os.environ, TF_IN_AUTOMATION="1"))
+    if r.returncode:
+        raise RuntimeError("terraform state pull failed: " + r.stderr[-300:])
+    txt = [r.stdout]
+    for f in os.listdir(tfdir):
+        if f.endswith(".tf"):
+            txt.append(open(os.path.join(tfdir, f), errors="ignore").read())
+    return "\n".join(txt).lower()
