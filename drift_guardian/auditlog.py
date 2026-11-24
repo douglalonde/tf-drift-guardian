@@ -1,6 +1,12 @@
 """Attribute drift to a principal using GCP Admin Activity audit logs (writes only)."""
 import json, re, subprocess
 
+# Google-managed robots (GKE, Compute, Cloud Build, ...) create and change things as part of normal operation: never a person's change
+GOOGLE_MANAGED = re.compile(r"(@container-engine-robot|@gcp-sa-[a-z0-9-]+|@compute-system|@cloudservices|@cloudbuild|@serverless-robot-prod|@dataflow-service-producer-prod|@gae-api-prod|@cloud-ml)\.?(iam\.)?gserviceaccount\.com$|@cloudservices\.gserviceaccount\.com$")
+
+def managed(who):
+    return bool(who and GOOGLE_MANAGED.search(who))
+
 def fetch(project, lookback_days, gcloud="gcloud", limit=2000, env=None):
     import datetime
     since = (datetime.datetime.utcnow() - datetime.timedelta(days=lookback_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -28,7 +34,7 @@ def attribute(finding, events, ignore_principals):
     for e in events:  # gcloud returns newest first
         p = (e.get("protoPayload") or {})
         who = (p.get("authenticationInfo") or {}).get("principalEmail")
-        if not who or who in ignore_principals: continue
+        if not who or who in ignore_principals or managed(who): continue
         meth = p.get("methodName", "")
         if re.search(r"(^|\.)(get|list|watch)", meth, re.I): continue
         blob = json.dumps(p).lower()
@@ -46,7 +52,7 @@ def unmanaged_creates(events, ignore_principals, known_blob):
         p = e.get("protoPayload") or {}
         who = (p.get("authenticationInfo") or {}).get("principalEmail")
         meth = p.get("methodName", "")
-        if not who or who in ignore_principals or who.startswith("system:"): continue
+        if not who or who in ignore_principals or managed(who) or who.startswith("system:"): continue
         if meth.startswith("io.k8s") or not re.search(r"(^|[.])(create|insert)", meth, re.I): continue
         res = p.get("resourceName") or ""
         short = res.rstrip("/").split("/")[-1].lower()
@@ -57,3 +63,21 @@ def unmanaged_creates(events, ignore_principals, known_blob):
                     "actor": who, "confidence": "audit-log",
                     "evidence": {"method": meth, "time": e.get("timestamp"), "resource": res}})
     return out
+
+def attribute_all(finding, events, ignore_principals):
+    """Every principal with a matching write event (same token rule as attribute), newest first, one row each:
+    [{"who", "time", "method", "count"}]. Findings that already carry an actor (unmanaged creates) return just that one."""
+    if finding.get("actor"):
+        ev = finding.get("evidence") or {}
+        return [{"who": finding["actor"], "time": ev.get("time"), "method": ev.get("method"), "count": 1}]
+    toks = tokens_for(finding["diff"], finding["address"])
+    rows = {}
+    for e in events:  # newest first
+        p = e.get("protoPayload") or {}
+        who = (p.get("authenticationInfo") or {}).get("principalEmail")
+        meth = p.get("methodName", "")
+        if not who or who in ignore_principals or managed(who) or re.search(r"(^|\.)(get|list|watch)", meth, re.I): continue
+        if any(t in json.dumps(p).lower() for t in toks):
+            r = rows.setdefault(who, {"who": who, "time": e.get("timestamp"), "method": meth, "count": 0})
+            r["count"] += 1
+    return list(rows.values())

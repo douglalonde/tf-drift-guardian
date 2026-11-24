@@ -1,6 +1,6 @@
 """Run checkout + init + plan locally in the app's OWN clone (never the user's working checkouts).
 Read-only toward GCP/TFE: init + plan only. Never apply."""
-import os, re, shutil, subprocess
+import json, os, re, shutil, subprocess
 
 def _run(cmd, cwd, env=None, timeout=1800):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
@@ -17,14 +17,67 @@ def ensure_clone(repo_url, branch, dest):
         if r.returncode: raise RuntimeError("git clone failed: %s" % r.stderr.strip()[:300])
     return _run(["git", "rev-parse", "HEAD"], dest).stdout.strip()
 
+PIN_FILE = "zz_drift_provider_override.tf"      # written into the tool's own checkout only; never committed
+_PIN_NAME, _PIN_VER = re.compile(r"^[a-z0-9-]{1,40}$"), re.compile(r"^[~<>=! 0-9.,-]{1,40}$")
+
+
+def apply_pins(cfg_proj, tfdir):
+    """Make the tool's checkout use the provider versions in the project's `provider_pins` (config.json, e.g. {"google": "7.46.2"}) by writing an
+    override file next to the .tf files. Needed when the repo does not pin a provider: a fresh `init` takes the newest release, which can fail to
+    read state written by an older one. Returns True when the pins changed since the last init, so the caller must run `init -upgrade`."""
+    pins = cfg_proj.get("provider_pins") or {}
+    for k, v in pins.items():
+        if not _PIN_NAME.match(str(k)) or not _PIN_VER.match(str(v)): raise ValueError("invalid provider pin %r: %r" % (k, v))
+    p, marker = os.path.join(tfdir, PIN_FILE), os.path.join(tfdir, ".terraform", "drift-pins.json")
+    if pins:
+        body = "terraform {\n  required_providers {\n" + "".join('    %s = {\n      source  = "hashicorp/%s"\n      version = "%s"\n    }\n' % (k, k, v) for k, v in sorted(pins.items())) + "  }\n}\n"
+        with open(p, "w") as f: f.write(body)
+    elif os.path.exists(p):
+        os.remove(p)
+    want = json.dumps(pins, sort_keys=True)
+    try:
+        have = open(marker).read()
+    except OSError:
+        have = "{}"
+    return want != have
+
+
+def record_pins(cfg_proj, tfdir):
+    marker = os.path.join(tfdir, ".terraform", "drift-pins.json")
+    try:
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        with open(marker, "w") as f: f.write(json.dumps(cfg_proj.get("provider_pins") or {}, sort_keys=True))
+    except OSError:
+        pass          # only a cache of what was last initialised: worst case the next run initialises again
+
+
+def slug(url):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", url)
+
+
+def source(cfg_proj, workdir_root):
+    """-> (git repository root, Terraform folder relative to it). With `repo_url` (+ `tf_dir`, the folder inside the repo) the app keeps its OWN clone
+    under <workdir>/repos/, so nothing needs to be checked out on this machine. `tf_path` (a folder in a local checkout) still works as the fallback."""
+    url = cfg_proj.get("repo_url")
+    if url:
+        dest = os.path.join(os.path.expanduser(workdir_root), "repos", slug(url))
+        if not os.path.isdir(os.path.join(dest, ".git")):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            r = _run(["git", "clone", "-q", "--no-checkout", url, dest], None)
+            if r.returncode: raise RuntimeError("git clone %s failed: %s" % (url, r.stderr.strip()[:300]))
+        return dest, cfg_proj.get("tf_dir") or "core"
+    src = os.path.expanduser(cfg_proj["tf_path"])
+    root = _run(["git", "rev-parse", "--show-toplevel"], src)
+    if root.returncode: raise RuntimeError("tf_path is not inside a git repository: %s" % src)
+    root = root.stdout.strip()
+    return root, os.path.relpath(os.path.realpath(src), os.path.realpath(root))
+
+
 def master_tree(cfg_proj, workdir_root):
     """tf_path mode: a clean, detached checkout of origin/<branch> (default master) in the app's OWN work folder, as a git worktree of
     the repo that holds tf_path. The scan therefore always reads the current Terraform in master, whatever the person has checked out,
     and their working copy (branch, uncommitted edits) is never touched. Returns (commit, directory of the Terraform inside it)."""
-    src = os.path.expanduser(cfg_proj["tf_path"])
-    root = _run(["git", "rev-parse", "--show-toplevel"], src)
-    if root.returncode: raise RuntimeError("tf_path is not inside a git repository: %s" % src)
-    root = root.stdout.strip(); rel = os.path.relpath(os.path.realpath(src), os.path.realpath(root))
+    root, rel = source(cfg_proj, workdir_root)
     branch = cfg_proj.get("branch", "master")
     r = _run(["git", "fetch", "-q", "origin", branch], root)
     if r.returncode: raise RuntimeError("git fetch origin %s failed (cannot confirm master is current): %s" % (branch, r.stderr.strip()[:300]))
@@ -49,16 +102,18 @@ def plan(cfg_proj, workdir_root, base_env=None, log_dir=None):
     Two modes: `tf_path` = plan the current origin/master of the repo that holds that directory (own worktree, GCS/any backend, monorepo ok);
     `repo_url` = plan in the app's own clone. Read-only: init (only if missing) + plan -lock=false. Never apply."""
     tf = cfg_proj.get("terraform_bin") or shutil.which("terraform") or "terraform"
-    if cfg_proj.get("tf_path"):
+    if cfg_proj.get("tf_path") or cfg_proj.get("repo_url"):
         commit, tfdir = master_tree(cfg_proj, workdir_root)
-        need_init = not os.path.isdir(os.path.join(tfdir, ".terraform"))
+        repinned = apply_pins(cfg_proj, tfdir)
+        need_init = repinned or not os.path.isdir(os.path.join(tfdir, ".terraform"))
     else:
         dest = os.path.join(workdir_root, cfg_proj["project"])
         commit = ensure_clone(cfg_proj["repo_url"], cfg_proj.get("branch", "master"), dest)
         tfdir = os.path.join(dest, cfg_proj.get("tf_dir", "core")); need_init = True
     env = dict(base_env or os.environ, TF_IN_AUTOMATION="1")
     if need_init:
-        r = _run([tf, "init", "-input=false", "-no-color"], tfdir, env)
+        r = _run([tf, "init", "-input=false", "-no-color"] + (["-upgrade"] if cfg_proj.get("provider_pins") else []), tfdir, env)
+        if not r.returncode: record_pins(cfg_proj, tfdir)
         if r.returncode:
             raise RuntimeError("terraform init failed (expired gcloud ADC? `gcloud auth application-default login`; "
                                "TFE? `terraform login`): " + r.stdout[-400:] + r.stderr[-400:])

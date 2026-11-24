@@ -45,8 +45,46 @@ GCP access is either your own `gcloud auth application-default login` or a read-
 Other commands: `python3 -m drift_guardian.setup doctor [--online]` (what is still wrong), `--secrets` (re-enter secrets), `--uninstall` (remove the scheduled jobs).
 Try it without sending any Slack messages: `.venv/bin/python -m drift_guardian.main scan --dry-run`. Set `"enabled": false` on a project in `config.json` to skip it.
 
+## Review report with options (on demand or scheduled)
+A full comparison of GCP, Terraform and the dev / qa / qp copies, as one HTML page where you pick what to do with each finding.
+```
+python3 -m drift_guardian.review report [--project P] [--open]     # read-only: plan of origin/master + Cloud Asset inventory + audit log
+python3 -m drift_guardian.review serve [--open]                    # the same report with the 'Ask Claude' box working, on http://127.0.0.1:8765/
+python3 -m drift_guardian.review act [decisions.json] [--open-prs] [--jira KEY]
+python3 -m drift_guardian.review schedule [--day weekdays|daily|mon..sun] [--time 07:30]     # launchd; `unschedule` removes it
+```
+The report lists, per project (`~/.drift-guardian/reports/review-latest.html`):
+
+| Section | Options |
+|---|---|
+| **In GCP, not in Terraform** (new infrastructure) | Add permanently / Edit, then add permanently / Remove from GCP. Add and Edit also offer every missing dev, qa or qp copy, with a suggested name (editable) that follows the convention already used in the project (prefix or suffix, and the separator) |
+| **In both, but different** | Update Terraform to match GCP / Update GCP to match Terraform |
+| **In Terraform, not in GCP** | Create it in GCP (apply) / Remove it from Terraform |
+| **Missing dev / qa / qp copy** (resources whose name has dev, qa or qp) | Add the selected copies to Terraform / Add and create them in GCP |
+| **dev / qa / qp copies that differ** | Make the copy match the reference (qp, else qa) in Terraform, or in Terraform and GCP |
+
+**Ask Claude**: under *What was found* on each finding there is a question box. It works when the report is opened through `review serve` (a file opened from disk shows the box disabled). Each question runs a headless, read-only Claude in the project's master Terraform folder: it can read the code and run `gcloud ... describe/list`, nothing else. Only the served page can ask (loopback only, per-start token, Host/Origin checks).
+
+**Don't ask again**: next to *Leave it for now* there is a tickbox with an optional note. It records the name in the *Your name* box at the top (prefilled from `git config user.name`), your signed-in Google account, the time and the note. Acknowledged findings are hidden from later reports (they are still in the page, and counted in the header) until **Show previously acknowledged** is ticked; they then show who acknowledged them, when and why, and a warning if the details have changed since. Untick the box to undo it.
+- **Shared between people**: set `"acknowledged_store": "gs://{project}-terraform-state/drift-guardian/acknowledged.json"` in `config.json` (global, or on one project; `{project}` is filled in). Each project gets one JSON object, here in that project's Terraform state bucket under its own `drift-guardian/` prefix, so everyone who can run the tool sees the same list. Saves use the Cloud Storage `ifGenerationMatch` precondition: two people saving at once never overwrite each other (the second re-reads and retries). It uses **your own** gcloud login (`gcloud auth login`), not the read-only scan key, so you need `storage.objects.create/get/delete` on that bucket. Without the setting it is a local file, `~/.drift-guardian/acknowledged.json`.
+- On the served page (`review serve`) a tick is saved at once; on a report opened from disk it is saved when you run `review act` on the downloaded decisions.json. If the list cannot be read (no login, no access) nothing is hidden and the report says so; a damaged list is never overwritten.
+
+Choose, then **Download decisions.json** (choices are also kept in the browser). `review act` reads it:
+- **Terraform side**: one branch and one PR per project, written by headless Claude in a throwaway worktree (`--open-prs`; without it the tasks are only listed). It never applies.
+- **GCP side** (remove a resource, apply, create copies): written to `actions-<run>.sh`. **Nothing has run.** Each step prints what it will do and asks y/N, and applies are always a `terraform plan` first. It uses your own login, not the read-only scan key.
+
+What it compares: only the kinds of resource the project's Terraform actually uses (read from its state and its `.tf` files), out of the 21 GCP resource types the tool knows how to compare; GCP resources of any other kind are left out and counted in the report footer, as are Terraform kinds that have no GCP counterpart to compare. The 21 types (buckets, Pub/Sub, firewalls, networks, VMs, disks, Cloud SQL, GKE clusters and node pools, service accounts, BigQuery datasets, DNS zones, KMS key rings, Cloud Run, log metrics, alert policies, Artifact Registry; see `inventory.TYPES`). Secret Manager is never touched. GKE/Google generated objects, default networks and Google-managed service accounts are ignored; add more with `"inventory": {"ignore": ["regex matched against 'assetType name'"]}` or per project `"ignore"`. dev / qa / qp copies are checked for `np-*` projects only (set `"env_copies": true|false` per project); names that contain no dev, qa or qp are not guessed at, except for new GCP resources, where you are offered all three. Attributes that look like secrets are never written to the report. The Cloud Asset search worked with the read-only service account's existing roles on np-ca-finance; if it is refused on another project, grant `roles/cloudasset.viewer` there.
+
+### Extra Terraform roots (`stacks`)
+A project can list more Terraform roots than its main `tf_path`, for example another repo that deploys part of the same GCP project and has its own backend and variables. In `config.json`:
+```
+"stacks": [{"name": "sandbox", "repo_url": "git@ssh.bitbucket.org:thdca/ca-finance-sovos-s4-adapter.git", "tf_dir": "tf/gcp/sandbox", "branch": "master", "scm": "bitbucket",
+            "backend": {"bucket": "np-ca-finance-terraform-state", "prefix": "gtd-s4-adapter/sandbox"}, "vars": {"sap_env": "bs7"}}]
+```
+Per root the report reads the state (`terraform state pull`, via `init -reconfigure -backend-config=...`) so what it manages is not reported as new in GCP, and takes the "changed outside of Terraform" part of a normal `plan`. Variables without a default get the placeholder `unused` unless `vars` sets them, so **unapplied code in these roots is ignored** (placeholders would invent it). A root with no state object yet is skipped and named in the footer (it starts being read when its first state appears). Findings in a root offer Terraform changes only (no apply from here: its own pipeline applies), and `review act --open-prs` opens that root's PR in its own repo.
+
 ## Options and notes
-- `config.json` per project: `project`, `tf_path` (folder of the Terraform in a local clone; the scan plans `origin/<branch>` of that clone's repo, not your checkout), `branch`, `scm` (`bitbucket` or `github`), `terraform_bin`, `enabled` (`false` skips it; `--project NAME` still runs it), `gcp_credentials_file`.
+- `config.json` per project: `project`, `repo_url` + `tf_dir` (the Git remote and the Terraform folder inside it; the app keeps its own clone under `<workdir>/repos/`, so NOTHING needs to be checked out on your machine, and the scan, the plans and the PRs all work from `origin/<branch>`). The older `tf_path` (a folder in a local checkout) still works if `repo_url` is absent, `branch`, `scm` (`bitbucket` or `github`), `terraform_bin`, `enabled` (`false` skips it; `--project NAME` still runs it), `gcp_credentials_file`.
 - Global: `devops_channel`, `automation_principals`, `lookback_days`, `jira`, `plan_source` (`local`, or `jenkins` to read the archived plan of the Jenkins job in `deploy/Jenkinsfile.drift-plan`), `workdir`, `db`.
 - Set `DRIFT_HOME` to keep everything in another folder; `DRIFT_CONFIG` to use another config file.
 - The scan needs network access to the git remote and the Terraform backend (a failed `git fetch` is an error, not a stale scan).
@@ -54,3 +92,12 @@ Try it without sending any Slack messages: `.venv/bin/python -m drift_guardian.m
 
 ## Run / test
 `deploy/run.sh scan --dry-run` (no Slack messages), `deploy/run.sh responder`, `python3 -m unittest discover -s tests`.
+
+## Review & apply (served page)
+
+On the page opened by `review serve`, **Review & apply…** lists only the items you chose, grouped Add / Edit / Remove / Ignore, each ticked (untick to leave one out). **Confirm** then:
+1. records the ticked "don't ask again" items;
+2. for add/edit items, has headless Claude make the Terraform edits in a throwaway local worktree (nothing pushed) and runs `terraform plan -out` for just those resources, showing the live output with any destroy/replace called out;
+3. asks whether to run `terraform apply`, which applies exactly the saved plan (optionally pushing the branch and opening the PR afterwards);
+4. "Remove from GCP" items are separate `gcloud ... delete` commands, each unticked, run only when you tick them and press the button.
+Everything uses your own gcloud login, not the read-only scan key. Roots with Terraform variables you have not set under the stack's `vars` are not planned.

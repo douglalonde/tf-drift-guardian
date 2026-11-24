@@ -26,3 +26,25 @@ def ask_owner(token, user_id, f):
 
 def post(token, channel, text):
     return _call(token, "chat.postMessage", {"channel": channel, "text": text})
+
+
+def create_canvas(token, title, markdown, channel_id):
+    """Create a standalone canvas and give every member of `channel_id` edit access. Needs the canvases:write scope.
+    Returns the canvas id; use canvas_url() for a link."""
+    cid = _call(token, "canvases.create", {"title": title, "document_content": {"type": "markdown", "markdown": markdown}})["canvas_id"]
+    _call(token, "canvases.access.set", {"canvas_id": cid, "access_level": "write", "channel_ids": [channel_id]})
+    return cid
+
+def canvas_url(token, canvas_id):
+    req = urllib.request.Request("https://slack.com/api/auth.test", method="POST", headers={"Authorization": "Bearer " + token})
+    r = json.load(urllib.request.urlopen(req, timeout=30))
+    return "%s/docs/%s/%s" % (r["url"].rstrip("/"), r["team_id"], canvas_id)
+
+def post_blocks(token, channel, text, blocks):
+    return _call(token, "chat.postMessage", {"channel": channel, "text": text, "blocks": blocks, "unfurl_links": False})
+
+
+def scopes(token):
+    """The scopes the bot token really has right now (a scope added in the app settings only counts after reinstall)."""
+    req = urllib.request.Request("https://slack.com/api/auth.test", method="POST", headers={"Authorization": "Bearer " + token})
+    return set((urllib.request.urlopen(req, timeout=30).headers.get("x-oauth-scopes") or "").split(","))

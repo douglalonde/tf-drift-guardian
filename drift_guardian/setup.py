@@ -16,6 +16,7 @@ from . import config
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LABEL_SCAN, LABEL_RESP = "com.homedepot.drift-guardian", "com.homedepot.drift-guardian.responder"
+LABEL_REPORT = "com.homedepot.drift-guardian.report"
 
 # name -> (what it is for, how to get it)
 SECRETS = {
@@ -57,6 +58,7 @@ def plist_bytes(label, args, workdir, path, log, schedule=None, keep_alive=False
 
 
 WEEKDAYS_7AM = [{"Weekday": w, "Hour": 7, "Minute": 0} for w in range(1, 6)]
+WEDNESDAY_8AM = {"Weekday": 3, "Hour": 8, "Minute": 0}
 
 
 def launchd_path(tools):
@@ -127,6 +129,7 @@ def doctor_problems(home, tools=None, online=None):
     if not projects:
         bad.append("no enabled project in config.json")
     for p in projects:
+        if p.get("repo_url"): continue      # the app clones it itself: nothing needs to exist locally
         try:
             git_info(p.get("tf_path", ""))
         except ValueError as e:
@@ -240,7 +243,7 @@ def install(ask=input, secret=getpass.getpass, out=print, home=None, tools=None,
     bad = doctor_problems(home, tools, online)
     for b in bad: out("  - " + b)
     out("All good." if not bad else "\nFix the items above and run: python3 -m drift_guardian.setup doctor")
-    if sys.platform == "darwin" and not bad and ask("\nRun the scan on weekdays at 07:00 and keep the Slack button listener running, using macOS launchd? [y/N] ").strip().lower() == "y":
+    if sys.platform == "darwin" and not bad and ask("\nPost the drift report on Wednesdays at 08:00 and keep the Slack button listener running, using macOS launchd? [y/N] ").strip().lower() == "y":
         out(schedule(py, home, tools))
     else:
         out("\nTry it now (no Slack messages):  %s -m drift_guardian.main scan --dry-run\nButtons listener:                 %s -m drift_guardian.responder" % (py, py))
@@ -254,7 +257,7 @@ def _agents():
 def schedule(py, home, tools, run=subprocess.run):
     os.makedirs(_agents(), exist_ok=True); os.makedirs(os.path.join(home, "logs"), exist_ok=True)
     path = launchd_path(tools); msgs = []
-    jobs = ((LABEL_SCAN, [py, "-m", "drift_guardian.main", "scan"], dict(schedule=WEEKDAYS_7AM), "scan.log"),
+    jobs = ((LABEL_REPORT, [py, "-m", "drift_guardian.report"], dict(schedule=WEDNESDAY_8AM), "report.log"),
             (LABEL_RESP, [py, "-m", "drift_guardian.responder"], dict(keep_alive=True), "responder.log"))
     for label, args, kw, log in jobs:
         f = os.path.join(_agents(), label + ".plist")
@@ -266,7 +269,7 @@ def schedule(py, home, tools, run=subprocess.run):
 
 
 def uninstall(run=subprocess.run):
-    for label in (LABEL_SCAN, LABEL_RESP):
+    for label in (LABEL_SCAN, LABEL_REPORT, LABEL_RESP, "com.homedepot.drift-guardian.review"):
         run(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), label)], capture_output=True)
         f = os.path.join(_agents(), label + ".plist")
         if os.path.exists(f): os.remove(f)

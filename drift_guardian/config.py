@@ -51,7 +51,14 @@ def env(name, required=True):
 
 def tool(cfg, name):
     """Path of a command line tool: `<name>_bin` in the config, else found on PATH, else the bare name."""
-    return (cfg or {}).get(name + "_bin") or shutil.which(name) or name
+    found = (cfg or {}).get(name + "_bin") or shutil.which(name)
+    if found:
+        return found
+    for d in ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/google-cloud-sdk/bin"):   # not on PATH in launchd jobs and some shells
+        f = os.path.join(os.path.expanduser(d), name)
+        if os.path.isfile(f) and os.access(f, os.X_OK):
+            return f
+    return name
 
 def gcp_env(cfg):
     """Env for every gcloud/terraform subprocess. With `gcp_credentials_file` (a service-account key) the app

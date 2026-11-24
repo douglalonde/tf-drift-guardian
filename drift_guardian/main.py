@@ -5,7 +5,12 @@ from .state import State
 
 RENAG_SECS = 3 * 86400
 
-def scan(cfg, proj, st, dry, plan_file=None, events_file=None):
+def notify_on(cfg, which):
+    """Notifications are disabled unless config.json turns them on:  "notify": {"devops": true, "owner_dm": true}"""
+    return bool((cfg.get("notify") or {}).get(which, False))
+
+def gather(cfg, proj, plan_file=None, events_file=None, lookback_days=None, unmanaged=True):
+    """Plan + audit log for one project. Returns (cfg, src, parsed, skipped, events, items). Sends nothing."""
     cfg = dict(cfg, **({"gcp_credentials_file": proj["gcp_credentials_file"]} if "gcp_credentials_file" in proj else {}))
     skipped = []
     if plan_file:
@@ -15,19 +20,22 @@ def scan(cfg, proj, st, dry, plan_file=None, events_file=None):
     else:
         commit, text, skipped = terraform_local.plan(proj, os.path.expanduser(cfg.get("workdir", os.path.join(config.home_dir(), "work"))), config.gcp_env(cfg), os.path.join(config.home_dir(), "logs")); src = "local@" + commit[:8]
     parsed = plan_parser.parse(text)
+    events = json.load(open(events_file)) if events_file else auditlog.fetch(proj["project"], lookback_days or cfg.get("lookback_days", 7), config.tool(cfg, "gcloud"), env=config.gcp_env(cfg))
+    items = list(parsed["drift"])
+    if unmanaged and (proj.get("tf_path") or proj.get("repo_url")) and not plan_file:   # resources created by hand never appear in the plan: use the audit log
+        blob = terraform_local.known_blob(proj, config.gcp_env(cfg), cfg.get("workdir", os.path.join(config.home_dir(), "work")))
+        items += auditlog.unmanaged_creates(events, set(cfg.get("automation_principals", [])), blob)
+    return cfg, src, parsed, skipped, events, items
+
+def scan(cfg, proj, st, dry, plan_file=None, events_file=None):
+    cfg, src, parsed, skipped, events, items = gather(cfg, proj, plan_file, events_file)
     print("[%s] source=%s drift=%d pending=%d" % (proj["project"], src, len(parsed["drift"]), len(parsed["pending"])))
     if skipped:   # name the gap: these were NOT checked for drift
         print("  COVERAGE GAP: %d resources could not be refreshed and were skipped: %s" % (len(skipped), ", ".join(skipped)))
-        if not dry:
+        if not dry and notify_on(cfg, "devops"):
             slack.post(config.env("SLACK_BOT_TOKEN"), cfg["devops_channel"],
                 "*Drift scan of `%s` skipped %d unreadable resources* (stopped instance or no access): %s" % (proj["project"], len(skipped), ", ".join("`%s`" % a for a in skipped)))
-    events = json.load(open(events_file)) if events_file else auditlog.fetch(proj["project"], cfg.get("lookback_days", 7), config.tool(cfg, "gcloud"), env=config.gcp_env(cfg))
-    items = list(parsed["drift"])
-    if proj.get("tf_path") and not plan_file:   # resources created by hand never appear in the plan: use the audit log
-        blob = terraform_local.known_blob(proj, config.gcp_env(cfg), cfg.get("workdir", os.path.join(config.home_dir(), "work")))
-        unmanaged = auditlog.unmanaged_creates(events, set(cfg.get("automation_principals", [])), blob)
-        print("[%s] unmanaged creates found in audit log: %d" % (proj["project"], len(unmanaged)))
-        items += unmanaged
+    print("[%s] unmanaged creates found in audit log: %d" % (proj["project"], sum(1 for i in items if i["address"].startswith("unmanaged:"))))
     if not items:
         return
     ignore = set(cfg.get("automation_principals", []))
@@ -45,13 +53,13 @@ def scan(cfg, proj, st, dry, plan_file=None, events_file=None):
         print("  %s -> %s (%s)" % (d["address"], actor or "unattributed", conf))
         if dry:
             continue
-        if human:
+        if human and notify_on(cfg, "owner_dm"):
             uid = slack.user_by_email(tok, actor)
             if uid:
                 slack.ask_owner(tok, uid, d); st.set(d["id"], actor=actor, confidence=conf, status="asked")
                 continue
         unattributed.append(d)
-    if unattributed and not dry:
+    if unattributed and not dry and notify_on(cfg, "devops"):
         lines = ["*Terraform drift in `%s` with no human owner found* (SA change, no audit match, or no Slack user):" % proj["project"]]
         lines += ["- `%s` (%s) actor=%s" % (d["address"], d["action"], d["actor"] or "unknown") for d in unattributed]
         slack.post(tok, devops, "\n".join(lines))

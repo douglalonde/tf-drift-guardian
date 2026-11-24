@@ -1,0 +1,10 @@
+[
+ {"name":"//pubsub.googleapis.com/projects/np-ca-merch/topics/orders-dev","assetType":"pubsub.googleapis.com/Topic","displayName":"projects/np-ca-merch/topics/orders-dev","location":"global"},
+ {"name":"//pubsub.googleapis.com/projects/np-ca-merch/topics/orders-qa","assetType":"pubsub.googleapis.com/Topic","displayName":"projects/np-ca-merch/topics/orders-qa","location":"global","createTime":"2026-11-16T15:02:00Z"},
+ {"name":"//storage.googleapis.com/projects/_/buckets/pricing-reports","assetType":"storage.googleapis.com/Bucket","displayName":"pricing-reports","location":"US-EAST1","createTime":"2026-11-10T12:00:00Z"},
+ {"name":"//storage.googleapis.com/projects/_/buckets/gke-abc-logs","assetType":"storage.googleapis.com/Bucket","displayName":"gke-abc-logs","location":"US"},
+ {"name":"//compute.googleapis.com/projects/np-ca-merch/global/firewalls/gke-foo-123","assetType":"compute.googleapis.com/Firewall","displayName":"gke-foo-123","location":"global"},
+ {"name":"//iam.googleapis.com/projects/np-ca-merch/serviceAccounts/svc@other-project.iam.gserviceaccount.com","assetType":"iam.googleapis.com/ServiceAccount","displayName":"x","location":"global","additionalAttributes":{"email":"svc@other-project.iam.gserviceaccount.com"}},
+ {"name":"//pubsub.googleapis.com/projects/np-ca-merch/topics/cache-dev","assetType":"pubsub.googleapis.com/Topic","displayName":"projects/np-ca-merch/topics/cache-dev","location":"global"},
+ {"name":"//pubsub.googleapis.com/projects/np-ca-merch/topics/cache-qa","assetType":"pubsub.googleapis.com/Topic","displayName":"projects/np-ca-merch/topics/cache-qa","location":"global"}
+]

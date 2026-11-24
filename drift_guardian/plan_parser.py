@@ -22,7 +22,7 @@ def parse(text):
             (drift if section == "drift" else pending).append(cur)
             continue
         if cur is not None:
-            if line.startswith("Unless you have made equivalent changes") or line.startswith("Plan:"):
+            if line.startswith(("Unless you have made equivalent changes", "Plan:", "This is a refresh-only plan", "If you were expecting these changes")):
                 cur = None; continue
             cur["diff"].append(line)
     for f in drift + pending:

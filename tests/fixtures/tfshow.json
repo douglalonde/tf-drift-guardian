@@ -1,0 +1,5 @@
+{"values":{"root_module":{"resources":[
+ {"address":"google_pubsub_topic.orders_dev","mode":"managed","type":"google_pubsub_topic","name":"orders_dev","values":{"name":"orders-dev","project":"np-ca-merch","labels":{"env":"dev"}},"sensitive_values":{}},
+ {"address":"google_pubsub_topic.cache_dev","mode":"managed","type":"google_pubsub_topic","name":"cache_dev","values":{"name":"cache-dev","project":"np-ca-merch","message_retention_duration":"86400s","labels":{"env":"dev"},"api_key":"SHOULD-NEVER-APPEAR"},"sensitive_values":{}},
+ {"address":"google_pubsub_topic.cache_qa","mode":"managed","type":"google_pubsub_topic","name":"cache_qa","values":{"name":"cache-qa","project":"np-ca-merch","message_retention_duration":"172800s","labels":{"env":"qa"},"api_key":"SHOULD-NEVER-APPEAR-2"},"sensitive_values":{}}
+],"child_modules":[]}}}
