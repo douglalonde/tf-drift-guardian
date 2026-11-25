@@ -1,7 +1,7 @@
 """`review serve`: serves a report on 127.0.0.1 and answers the "Ask Claude" box under each finding.
 Each question runs a headless, READ-ONLY Claude (it may read the Terraform code and run gcloud describe/list) in the project's Terraform folder.
 Only this server's own page can ask: random per-start token, Host and Origin checks, loopback only."""
-import hmac, http.server, json, os, secrets, subprocess, threading, urllib.parse
+import hmac, http.server, json, os, secrets, subprocess, threading, time, urllib.parse
 import glob, subprocess as _sp, sys
 from . import acks, auth, config, done, htmlreport, runner, setuppage, webconfig
 
@@ -48,6 +48,13 @@ def newest_report():
     return js[-1] if js else None
 
 
+def _only_configured(doc):
+    """A project removed in Setup disappears from the report too (older reports still list it)."""
+    names = {p.get("project") for p in webconfig.read().get("projects", [])}
+    if not names: return doc
+    return dict(doc, projects=[p for p in doc["projects"] if p["project"] in names], findings=[f for f in doc["findings"] if f.get("project") in names])
+
+
 def _repo_thread(job, cfg, url, branch):
     try:
         wd = os.path.expanduser(cfg.get("workdir", os.path.join(config.home_dir(), "work")))
@@ -58,14 +65,44 @@ def _repo_thread(job, cfg, url, branch):
         runner._BUSY.release()
 
 
-def _report_thread(job):
+def _report_thread(job, projects=None):
+    """Scan the given projects one after the other (each is merged into the newest report), or all enabled ones when none are given.
+    A project that could not be read still produces a report that says so, so exit code 1 is not a failure of the job."""
     try:
-        rc, _ = runner.stream(job, [sys.executable, "-m", "drift_guardian.review", "report", "--quiet"], os.path.dirname(os.path.dirname(os.path.abspath(__file__))), dict(os.environ), 3600)
-        job.state = "scanned" if rc == 0 else "failed"
+        cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        base = [sys.executable, "-m", "drift_guardian.review", "report", "--quiet"]
+        bad = 0
+        for p in (projects or [None]):
+            if p: job.log("== Scanning %s" % p)
+            rc, _ = runner.stream(job, base + (["--project", p, "--merge"] if p else []), cwd, dict(os.environ), 3600)
+            if rc not in (0, 1): bad += 1; job.log("ERROR: the scan of %s stopped unexpectedly (exit %s)" % (p or "all projects", rc))
+        job.state = "failed" if bad else "scanned"
     except Exception as e:
         job.log("ERROR: " + str(e)[:400]); job.state = "failed"
     finally:
         runner._BUSY.release()
+
+
+_EVENTS = {}      # (project, days) -> (time, events): one audit-log read serves every "Who made this?" click for a few minutes
+WHO_DAYS = 90
+
+
+def who_made(doc, fid, run=subprocess.run, now=time.time):
+    """Live audit-log lookup of who created or changed one finding's resource (the report itself only reads the last few days). Uses the person's own login."""
+    from . import analysis, auditlog
+    from .report import fmt_et
+    f = next((x for x in doc["findings"] if x["id"] == fid), None)
+    if not f: raise ValueError("unknown finding")
+    if f.get("category") not in ("new_in_gcp", "changed"): raise ValueError("this kind of finding has no single change to look up")
+    key = (f["project"], WHO_DAYS); hit = _EVENTS.get(key)
+    if not hit or now() - hit[0] > 600:
+        ev = auditlog.fetch(f["project"], WHO_DAYS, config.tool({}, "gcloud"), limit=5000, env=acks.own_login_env())
+        hit = _EVENTS[key] = (now(), ev)
+    rows, created = analysis.who_rows(f, hit[1])
+    tm = lambda t: fmt_et(t) if t else ""
+    conv = lambda r: {"who": r["who"], "when": tm(r["when"]), "method": r["method"], "count": r["count"], "managed": r["managed"]}
+    return {"rows": [conv(r) for r in rows], "created": dict(conv(created), when=tm(created["first"])) if created else None, "days": WHO_DAYS, "events": len(hit[1]), "truncated": len(hit[1]) >= 5000, "oldest": tm(min((e.get("timestamp") or "~") for e in hit[1])) if hit[1] else "",
+            "created_at_gcp": tm((f.get("asset") or {}).get("createTime")) if f.get("category") == "new_in_gcp" else ""}
 
 
 def make_server(cfg, doc_path, port=8765, run=subprocess.run):
@@ -104,25 +141,33 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
                 return self._send(200, setuppage.render(token, webconfig.public_view(), webconfig.needs_setup(), not cur()), "text/html")
             if not cur() or webconfig.needs_setup():      # first launch: nothing configured or nothing scanned yet
                 self.send_response(302); self.send_header("Location", "/setup"); self.end_headers(); return
-            self._send(200, htmlreport.render(done.annotate(acks.annotate(json.load(open(cur())))), ask={"token": token}), "text/html")
+            self._send(200, htmlreport.render(done.annotate(acks.annotate(_only_configured(json.load(open(cur()))))), ask={"token": token, "projects": [p.get("project") for p in webconfig.read().get("projects", []) if p.get("enabled", True) is not False]}), "text/html")
         def do_POST(self):
-            if self.path not in ("/ask", "/ack", "/plan", "/apply", "/delete", "/reauth", "/setup/save", "/setup/scan", "/scan") or not authorized(self.headers, self.server.server_port, token):
+            if self.path not in ("/ask", "/ack", "/plan", "/apply", "/delete", "/reauth", "/who", "/setup/save", "/setup/scan", "/scan") or not authorized(self.headers, self.server.server_port, token):
                 return self._send(403, json.dumps({"error": "forbidden"}))
             try:
                 n = int(self.headers.get("Content-Length", "0"))
                 if n > 200000: raise ValueError("too large")
                 q = json.loads(self.rfile.read(n))
                 if self.path == "/setup/save":
-                    n = webconfig.save(q.get("projects") or [])
+                    wd = os.path.expanduser(cfg.get("workdir", os.path.join(config.home_dir(), "work")))
+                    n = webconfig.save(webconfig.resolve(q.get("projects") or [], wd))
                     cfg["projects"] = webconfig.read().get("projects", [])
-                    return self._send(200, json.dumps({"saved": n}))
+                    return self._send(200, json.dumps({"saved": n, "projects": webconfig.public_view()}))
                 if self.path in ("/setup/scan", "/scan"):
                     if not runner._BUSY.acquire(blocking=False): raise ValueError("another job is still running")
                     j = runner.Job("setup"); j.state = "scanning"; runner.JOBS[j.id] = j
-                    if self.path == "/scan": target, args = _report_thread, (j,)
+                    if self.path == "/scan":
+                        names = [str(x) for x in (q.get("projects") or ([q["project"]] if q.get("project") else []))][:50]
+                        known = [p.get("project") for p in webconfig.read().get("projects", [])]
+                        if any(x not in known for x in names):
+                            runner._BUSY.release(); raise ValueError("unknown project")
+                        target, args = _report_thread, (j, names or None)
                     else: target, args = _repo_thread, (j, cfg, str(q.get("repo_url", "")), str(q.get("branch", "master")))
                     threading.Thread(target=target, args=args, daemon=True).start()
                     return self._send(200, json.dumps({"job": j.id}))
+                if self.path == "/who":
+                    return self._send(200, json.dumps(who_made(json.load(open(cur())), str(q.get("id", "")), run)))
                 if self.path == "/reauth":
                     auth.start_reauth(force=bool(q.get("force")))
                     return self._send(200, json.dumps({"ok": True}))

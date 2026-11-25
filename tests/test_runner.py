@@ -207,3 +207,40 @@ class JudgeT(unittest.TestCase):
     def test_real_errors_always_block(self):
         errs, _ = runner.judge("Error: Invalid reference\n", [])
         self.assertEqual(errs, ["Error: Invalid reference"])
+
+
+class LocateDirTest(unittest.TestCase):
+    def setUp(self):
+        import subprocess, tempfile
+        self.t = tempfile.mkdtemp(); o = os.path.join(self.t, "origin"); self.c = os.path.join(self.t, "clone")
+        g = lambda args, cwd: subprocess.run(["git"] + args, cwd=cwd, check=True, capture_output=True)
+        for d, body in (("infra/terraform/pr-a-merch", 'resource "x" "y" {}\n'), ("zz/pr-a-merch", 'resource "x" "y" {}\n'), ("other/stack", 'project = "np-b-fin"\nresource "x" "y" {}\n'),
+                        ("misc/thing/np-c-xyz", 'resource "x" "y" {}\n')):
+            os.makedirs(os.path.join(o, d)); open(os.path.join(o, d, "main.tf"), "w").write(body)
+        g(["init", "-q", "-b", "master"], self.t) if False else None
+        os.makedirs(o, exist_ok=True); g(["init", "-q", "-b", "master"], o); g(["add", "-A"], o)
+        g(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"], o); g(["clone", "-q", o, self.c], self.t)
+
+    def test_by_name_prefers_terraform_folder(self):
+        from drift_guardian import terraform_local as tl
+        self.assertEqual(tl.locate_dir(self.c, "master", "pr-a-merch"), "infra/terraform/pr-a-merch")
+        self.assertEqual(tl.locate_dir(self.c, "master", "np-c-xyz"), "misc/thing/np-c-xyz")   # not under a terraform folder: still found
+
+    def test_by_project_setting_and_none(self):
+        from drift_guardian import terraform_local as tl
+        self.assertEqual(tl.locate_dir(self.c, "master", "np-b-fin"), "other/stack")
+        self.assertIsNone(tl.locate_dir(self.c, "master", "no-such-project"))
+
+    def test_guess_project(self):
+        from drift_guardian import terraform_local as tl
+        self.assertEqual(tl.guess_project(self.c, "master", "infra/terraform/pr-a-merch"), "pr-a-merch")
+        self.assertEqual(tl.guess_project(self.c, "master", "other/stack"), "np-b-fin")
+
+    def test_resolve_leaves_complete_rows_alone(self):
+        from drift_guardian import webconfig
+        rows = [{"project": "pr-a-merch", "repo_url": "git@x.org:o/r.git", "tf_dir": "a/b"}]
+        self.assertEqual(webconfig.resolve(rows, self.t), rows)
+
+    def test_terraform_found_without_path(self):
+        from drift_guardian import config
+        self.assertTrue(config.tool({}, "terraform").endswith("terraform"))

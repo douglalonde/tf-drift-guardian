@@ -47,6 +47,26 @@ def clean_project(p):
     return out
 
 
+def resolve(projects, workdir, locate=terraform_local.locate_dir, guess=terraform_local.guess_project):
+    """Fill what the person left blank: a missing Terraform folder is looked up by project name in the repository, a missing GCP project id is read from the folder."""
+    out = []
+    for p in projects:
+        p = dict(p); url = str(p.get("repo_url", "")).strip(); proj = str(p.get("project", "")).strip(); d = str(p.get("tf_dir", "")).strip().strip("/")
+        if url and REPO_URL.match(url) and (not proj or not d) and (proj or d):
+            br = str(p.get("branch") or "master").strip() or "master"
+            if not BRANCH.match(br): raise ValueError("invalid branch name")
+            root, _ = terraform_local.source({"repo_url": url}, workdir)
+            if not d:
+                d = locate(root, br, proj)
+                if not d: raise ValueError("%s: no Terraform folder for it was found in the repository (looked for a folder with that name and for project = \"%s\" in .tf files). Type the folder." % (proj, proj))
+            if not proj:
+                proj = guess(root, br, d)
+                if not proj: raise ValueError("%s: could not tell which GCP project this folder deploys to. Type the GCP project id." % d)
+            p["project"], p["tf_dir"] = proj, d
+        out.append(p)
+    return out
+
+
 def save(projects):
     """Replace the project list. Settings the page does not edit (extra roots, credentials file, acknowledged store, terraform_bin...) stay as they were."""
     cleaned = [clean_project(p) for p in projects]

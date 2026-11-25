@@ -52,6 +52,29 @@ def last_modified(short, events):
     return None
 
 
+def who_rows(f, events, limit=12):
+    """Everyone with a write event on this finding's resource in `events` (newest first), one row per person and kind of change:
+    [{"who", "when", "method", "count", "managed"}], plus {"created": the earliest create event or None}. A correlation from the audit log, not proof."""
+    from .auditlog import attribute_all, managed
+    rows = {}
+    if f.get("category") == "new_in_gcp":
+        pat = re.compile(r"(^|/)%s(@[^/]*)?(/|$)" % re.escape(inventory.asset_short(f["asset"])), re.I)
+        for e in events:
+            p = e.get("protoPayload") or {}
+            who = (p.get("authenticationInfo") or {}).get("principalEmail"); meth = p.get("methodName", "")
+            if not who or who.startswith("system:") or _READ.search(meth) or not pat.search(p.get("resourceName") or ""): continue
+            r = rows.setdefault((who, meth), {"who": who, "when": e.get("timestamp"), "method": meth, "count": 0, "managed": managed(who), "first": e.get("timestamp")})
+            r["count"] += 1; r["first"] = e.get("timestamp")
+    elif f.get("category") == "changed":
+        addr = f["address"].split(":", 1)[1] if f.get("stack") and ":" in f["address"] else f["address"]
+        for r in attribute_all({"diff": f.get("details") or "", "address": addr}, events, set()):
+            rows[(r["who"], r["method"])] = {"who": r["who"], "when": r["time"], "method": r["method"], "count": r.get("count", 1), "managed": managed(r["who"]), "first": r["time"]}
+    out = sorted(rows.values(), key=lambda r: r["when"] or "", reverse=True)[:limit]
+    creates = [r for r in rows.values() if re.search(r"(^|[.])(create|insert)", r["method"], re.I)]
+    created = min(creates, key=lambda r: r["first"] or "") if creates else None
+    return out, created
+
+
 def modified_text(m, lookback_days):
     """One line for the 'Last modified by' row."""
     from .auditlog import managed

@@ -15,7 +15,7 @@ header{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px 
 h1{font-size:18px;margin:0 0 2px}.mut{color:var(--mut)}.wrap{max-width:1080px;margin:0 auto;padding:0 16px}
 .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
 select,input[type=search],input[type=text],textarea{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit}
-button{background:var(--acc);color:var(--onacc);border:0;border-radius:6px;padding:7px 12px;font:inherit;cursor:pointer}button.alt{background:transparent;color:var(--acc);border:1px solid var(--acc)}button{transition:transform .08s,filter .08s}button:active:not(:disabled){transform:translateY(1px) scale(.96);filter:brightness(1.3)}@keyframes pop{0%{transform:scale(1);filter:none}35%{transform:scale(.93);filter:brightness(1.4)}100%{transform:scale(1);filter:none}}button.pressed{animation:pop .3s ease-out}@media(prefers-reduced-motion:reduce){button:active:not(:disabled){transform:none}@keyframes pop{0%{filter:none}35%{filter:brightness(1.4)}100%{filter:none}}}
+a.btn{display:inline-block;text-decoration:none;border-radius:6px;padding:7px 12px;font:inherit;border:1px solid var(--acc);color:var(--acc)}a.btn:active{transform:translateY(1px) scale(.96)}button{background:var(--acc);color:var(--onacc);border:0;border-radius:6px;padding:7px 12px;font:inherit;cursor:pointer}button.alt{background:transparent;color:var(--acc);border:1px solid var(--acc)}button{transition:transform .08s,filter .08s}button:active:not(:disabled){transform:translateY(1px) scale(.96);filter:brightness(1.3)}@keyframes pop{0%{transform:scale(1);filter:none}35%{transform:scale(.93);filter:brightness(1.4)}100%{transform:scale(1);filter:none}}button.pressed{animation:pop .3s ease-out}@media(prefers-reduced-motion:reduce){button:active:not(:disabled){transform:none}@keyframes pop{0%{filter:none}35%{filter:brightness(1.4)}100%{filter:none}}}
 section{margin:18px 0}section>h2{font-size:15px;margin:0 0 8px}details.cat>summary{cursor:pointer;font-size:15px;font-weight:600;padding:6px 0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:8px 0}.card.chosen{border-color:var(--acc)}
 .card h3{font-size:14px;margin:0;word-break:break-all}.meta{font-size:12px;color:var(--mut);margin:2px 0 6px}
@@ -41,7 +41,7 @@ footer{color:var(--mut);font-size:12px;margin:24px 0 60px}
 <label class="mut"><input type="checkbox" id="sa"> Show acknowledged and completed (<span id="san"></span>)</label>
 <input id="me" type="text" placeholder="Your name" size="16" title="Recorded with every Don't ask again">
 <span class="mut" id="count"></span><span style="flex:1"></span>
-<a id="gear" href="/setup" title="Setup: choose repositories and GCP projects" style="display:none;color:var(--acc);font-size:20px;text-decoration:none;padding:0 6px">&#9881;</a><button class="alt" id="th" title="Switch between dark and light">Light theme</button><button id="rb" title="Review the chosen items, plan them and optionally apply">Review &amp; apply…</button><button id="dl">Download decisions.json</button><button class="alt" id="cp">Copy</button></div>
+<a id="gear" href="/setup" title="Setup: choose repositories and GCP projects" style="display:none;color:var(--acc);font-size:20px;text-decoration:none;padding:0 6px">&#9881;</a><button class="alt" id="th" title="Switch between dark and light">Light theme</button><button id="rb" title="Review the chosen items, plan them and optionally apply">Review &amp; apply…</button><button class="alt" id="sp" style="display:none" title="Scan the projects you choose again and update this page">Scan Project(s)</button><a class="btn alt" id="sr" href="/setup#repo" style="display:none" title="Choose another Terraform repository and the folders inside it">Select Terraform Repository</a><span style="position:relative"><button class="alt" id="hb" aria-label="Menu" aria-haspopup="true" aria-expanded="false" title="Menu" style="font-size:18px;line-height:1;padding:5px 11px">&#9776;</button><div id="menu" role="menu" style="display:none;position:absolute;right:0;top:100%;margin-top:6px;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px;min-width:210px;z-index:30;box-shadow:0 6px 20px rgba(0,0,0,.35);flex-direction:column;gap:4px"><button class="alt" id="dl" role="menuitem">Download decisions.json</button><button class="alt" id="cp" role="menuitem">Copy decisions</button></div></span></div>
 </div></header>
 <main class="wrap" id="main"></main>
 <footer class="wrap" id="foot"></footer>
@@ -60,7 +60,7 @@ me.addEventListener('input',()=>{try{localStorage.setItem('drift-reviewer',me.va
 if(ASK)D.findings.forEach(f=>{const s=st(f);s.ack=!!f.ack;s.note=f.ack?f.ack.note:''});
 D.findings.forEach(f=>{if(f.done)st(f).option='leave'});document.getElementById('san').textContent=D.findings.filter(f=>f.ack||f.done).length;
 if(D.ack_error)document.getElementById('sub').after(el('div',{class:'danger',text:D.ack_error}));
-document.getElementById('sub').textContent='Generated '+D.generated+'  |  '+D.projects.map(p=>p.project+': '+(p.error?'NOT SCANNED':p.findings+' findings')).join('  |  ');
+document.getElementById('sub').textContent='Generated '+D.generated+'  |  '+D.projects.map(p=>p.project+': '+(p.error?'NOT SCANNED':p.findings+' findings')+(p.scanned?' (scanned '+p.scanned+')':'')).join('  |  ');
 const fp=document.getElementById('fp'),fc=document.getElementById('fc'),q=document.getElementById('q');
 fp.append(el('option',{value:'',text:'All projects'}),...D.projects.map(p=>el('option',{value:p.project,text:p.project})));
 fc.append(el('option',{value:'',text:'All categories'}),...Object.entries(D.categories).map(([k,v])=>el('option',{value:k,text:v})));
@@ -81,6 +81,16 @@ function card(f){
       go.disabled=false;qi.disabled=false;qi.focus()};
     go.addEventListener('click',send);qi.addEventListener('keydown',e=>{if(e.key==='Enter')send()});
     d.append(el('div',{class:'ask'},el('div',{class:'r'},qi,go),ans));c.append(d)}
+  if(f.category==='new_in_gcp'||f.category==='changed'){const wb=el('button',{class:'alt',text:f.category==='new_in_gcp'?'Who added this?':'Who changed this?',disabled:!ASK,title:ASK?'Looks the resource up in the GCP audit log (last 90 days) with your login':'Open the page with: python3 -m drift_guardian.review serve'}),wo=el('div',{class:'ans hidden',style:'margin-top:6px'});
+    wb.onclick=async()=>{wb.disabled=true;wo.classList.remove('hidden');wo.textContent='Reading the audit log for '+f.project+' (the first lookup in a project can take a minute)...';
+      try{const j=await api('/who',{id:f.id});const L=[];
+        if(j.created)L.push('Created by '+j.created.who+(j.created.managed?' [Google-managed account]':'')+' on '+j.created.when+' ('+j.created.method+')');
+        else if(f.category==='new_in_gcp')L.push('No create event found in the '+(j.truncated?'events read (back to '+j.oldest+')':'last '+j.days+' days')+(j.created_at_gcp?'; GCP says it was created '+j.created_at_gcp:'')+'. It is older than the audit log read here, or was made by a Google service.');
+        if(j.rows.length){L.push('',(f.category==='new_in_gcp'?'All changes':'Matching changes')+' in the last '+j.days+' days (newest first):');j.rows.forEach(r=>L.push('  '+r.when+'  '+r.who+(r.managed?' [Google-managed account]':'')+'  '+r.method+(r.count>1?'  x'+r.count:'')))}
+        else L.push('No matching change in the last '+j.days+' days ('+j.events+' audit events read).');
+        if(j.truncated)L.push('','Only the newest '+j.events+' audit events could be read (back to '+j.oldest+'), so older changes may be missing.');L.push('','This comes from the Admin Activity audit log and is a correlation, not proof.');wo.textContent=L.join('\n');wo.style.whiteSpace='pre-wrap'}
+      catch(e){wo.textContent='Could not look it up: '+e.message}wb.disabled=false};
+    c.append(el('div',{style:'margin:6px 0'},wb),wo)}
   const ob=el('div',{class:'opts'});
   const ed=el('textarea',{placeholder:'Describe what to change before it is added to Terraform (for example: set the label env=prod, use a different name).'}),cp=el('div',{class:'copies'});
   const sync=()=>{const o=f.options.find(x=>x.key===s.option)||f.options[0];ed.classList.toggle('hidden',!o.edit);cp.classList.toggle('hidden',!(o.copies&&(f.env_copies||[]).length));c.classList.toggle('chosen',s.option!=='leave')};
@@ -125,6 +135,27 @@ const payload=()=>JSON.stringify({run_id:D.run_id,generated:D.generated,reviewer
 document.getElementById('dl').onclick=()=>{const a=el('a',{href:URL.createObjectURL(new Blob([payload()],{type:'application/json'})),download:'drift-decisions-'+D.run_id+'.json'});document.body.append(a);a.click();a.remove()};
 document.getElementById('cp').onclick=async()=>{try{await navigator.clipboard.writeText(payload());document.getElementById('cp').textContent='Copied'}catch(e){window.prompt('Copy:',payload())}};
 
+const hb=document.getElementById('hb'),mn=document.getElementById('menu'),shut=()=>{mn.style.display='none';hb.setAttribute('aria-expanded','false')};
+hb.onclick=e=>{e.stopPropagation();const o=mn.style.display==='none';mn.style.display=o?'flex':'none';hb.setAttribute('aria-expanded',String(o))};
+document.addEventListener('click',e=>{if(!mn.contains(e.target))shut()});document.addEventListener('keydown',e=>{if(e.key==='Escape')shut()});mn.addEventListener('click',()=>setTimeout(shut,150));
+if(ASK){document.getElementById('sr').style.display='';const sp=document.getElementById('sp');sp.style.display='';sp.onclick=()=>{
+  const names=ASK.projects||[],boxes=names.map(n=>{const cb=el('input',{type:'checkbox'});cb.checked=!fp.value||fp.value===n;return {n,cb}});
+  const all=el('input',{type:'checkbox'});all.checked=boxes.every(b=>b.cb.checked);all.onchange=()=>boxes.forEach(b=>b.cb.checked=all.checked);
+  const st=el('div',{class:'mut',style:'margin-top:8px;min-height:1.4em'}),go=el('button',{text:'Scan selected'}),no=el('button',{class:'alt',text:'Cancel'});
+  const list=el('div',{style:'max-height:50vh;overflow:auto;margin:10px 0'},el('label',{class:'row'},all,el('b',{text:'Select all'})),...boxes.map(b=>el('label',{class:'row'},b.cb,b.n)));
+  const box=el('div',{class:'card',style:'background:var(--card);padding:18px;border-radius:10px;min-width:340px;max-width:90vw'},el('h3',{text:'Scan project(s)'}),
+    el('div',{class:'mut',text:'Only the ticked projects are scanned again (Terraform on master, GCP inventory, audit log); the others keep their last results. Nothing is changed in GCP or Terraform.'}),list,st,el('div',{style:'display:flex;gap:8px;justify-content:flex-end;margin-top:10px'},no,go));
+  const ov=el('div',{style:'position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:50'},box);document.body.append(ov);
+  no.onclick=()=>ov.remove();
+  go.onclick=async()=>{const pick=boxes.filter(b=>b.cb.checked).map(b=>b.n);if(!pick.length){st.textContent='Tick at least one project.';return}
+    go.disabled=true;boxes.forEach(b=>b.cb.disabled=true);all.disabled=true;st.textContent='Starting...';
+    const undo=()=>{go.disabled=false;boxes.forEach(b=>b.cb.disabled=false);all.disabled=false};
+    try{if(!await authCheck('Scanning needs your Google sign-in.')){st.textContent='Sign in using the popup, then press Scan selected again.';undo();return}
+      const j=await api('/scan',{projects:pick});let n=0,cur='';
+      const t=setInterval(async()=>{try{const r=await fetch('/job?id='+j.job+'&since='+n,{headers:{'X-Ask-Token':ASK.token}});if(r.status===403||r.status===404){clearInterval(t);st.textContent='The server was restarted, so this scan was lost. Reload the page and try again.';return}
+        const v=await r.json();n=v.next;v.lines.forEach(l=>{if(l.startsWith('== Scanning '))cur=l.slice(12)});st.textContent=cur?'Scanning '+cur+' ('+(pick.indexOf(cur)+1)+' of '+pick.length+')... a few minutes each':'Starting...';
+        if(v.state==='scanned'){clearInterval(t);st.textContent='Done. Reloading...';location.reload()}else if(v.state==='failed'){clearInterval(t);st.textContent='Scan failed: '+(v.lines.filter(l=>l.startsWith('ERROR')).pop()||v.notes[0]||'see the server log');no.textContent='Close'}}catch(e){}},1500)
+    }catch(e){st.textContent=e.message;undo()}}}}
 if(ASK)document.getElementById('gear').style.display='';const rb=document.getElementById('rb'),OPT=D.groups||{},GN={add:'Add',edit:'Edit',remove:'Remove',ignore:"Ignore (don't ask again)"};
 rb.disabled=!ASK;if(!ASK)rb.title='Start the page with  python3 -m drift_guardian.review serve  to plan and apply from here';
 const api=async(path,body)=>{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Ask-Token':ASK.token},body:JSON.stringify(body)});const j=await r.json();if(r.status===403)throw new Error('This page is out of date (the server was restarted since it was opened). Reload the page (Cmd+R) and try again.');if(!r.ok){if(AUTHRE.test(j.error||'')){authCheck(j.error);throw new Error('Waiting for Google sign-in: use the popup.')}throw new Error(j.error||r.status)}return j};
@@ -197,7 +228,9 @@ function authPopup(j,why){if(AUTHUP)return;AUTHUP=true;
       if(s.gcloud&&s.adc&&!s.running){clearInterval(t);msg.textContent='Signed in as '+(s.account||'you')+'. Reload the page to continue.';go.textContent='Reload page';go.disabled=false;go.onclick=()=>location.reload()}
       else if(!s.running&&s.msg){clearInterval(t);msg.textContent=s.msg;go.textContent='Try again';go.disabled=false;go.onclick=()=>{ov.remove();AUTHUP=false;authCheck('')}}}catch(e){}},2000)}}
 async function authCheck(why){if(!ASK)return true;try{const j=await(await fetch('/auth',{headers:{'X-Ask-Token':ASK.token}})).json();if(j.gcloud&&j.adc)return true;authPopup(j,why);return false}catch(e){return true}}
-if(ASK){authCheck('');if(D.ack_error&&AUTHRE.test(D.ack_error))authCheck('The shared "don\'t ask again" list could not be read.')}
+if(ASK){authCheck('');if(D.ack_error&&AUTHRE.test(D.ack_error))authCheck('The shared "don\'t ask again" list could not be read.');
+  if(D.projects.some(p=>AUTHRE.test(p.error||'')))authCheck('A project could not be scanned because the Google sign-in is no longer valid.');
+  let lastAuth=Date.now();document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-lastAuth>60000){lastAuth=Date.now();authCheck('')}});setInterval(()=>{if(!document.hidden){lastAuth=Date.now();authCheck('')}},300000)}
 rb.onclick=openReview;
 document.getElementById('foot').append(el('div',{text:D.footer}));render();
 </script></body></html>"""

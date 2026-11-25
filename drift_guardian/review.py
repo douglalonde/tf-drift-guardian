@@ -161,9 +161,23 @@ def build_doc(cfg, only=None, fx=None, now=None):
     return acks.annotate(doc)
 
 
+def merge_doc(old, new, project):
+    """Put one rescanned project into the newest report: its findings and status are replaced, every other project stays as it was."""
+    out = dict(new)
+    out["findings"] = [f for f in old["findings"] if f.get("project") != project] + new["findings"]
+    stamp = dict(new["projects"][0], scanned=new["generated"]) if new["projects"] else None
+    names = [p["project"] for p in old["projects"]]
+    out["projects"] = [stamp if p["project"] == project and stamp else p for p in old["projects"]] + ([stamp] if stamp and project not in names else [])
+    out["footer"] = ((old.get("footer") or "") + " Rescanned " + new["generated"] + ": " + (new.get("footer") or "")).strip()
+    return out
+
+
 def cmd_report(a, cfg):
     fx = {k: getattr(a, k) for k in ("plan", "events", "assets", "tfshow") if getattr(a, k, None)} or None
     doc = build_doc(cfg, a.project, fx)
+    if getattr(a, "merge", False) and a.project:      # rescan one project into the newest report
+        prev = sorted(glob.glob(os.path.join(reports_dir(), "review-2*.json")))
+        if prev: doc = merge_doc(json.load(open(prev[-1])), doc, a.project)
     d = reports_dir(); base = os.path.join(d, "review-%s" % doc["run_id"])
     json.dump(doc, open(base + ".json", "w"), indent=1)
     open(base + ".html", "w").write(htmlreport.render(doc))
@@ -248,7 +262,7 @@ def cmd_unschedule():
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="drift_guardian.review"); ap.add_argument("--config")
     sp = ap.add_subparsers(dest="cmd", required=True)
-    r = sp.add_parser("report"); r.add_argument("--project"); r.add_argument("--open", action="store_true"); r.add_argument("--quiet", action="store_true")
+    r = sp.add_parser("report"); r.add_argument("--project"); r.add_argument("--open", action="store_true"); r.add_argument("--quiet", action="store_true"); r.add_argument("--merge", action="store_true", help="with --project: put the result into the newest report instead of a one-project report")
     for k in ("plan", "events", "assets", "tfshow"): r.add_argument("--" + k + "-file", dest=k)
     t = sp.add_parser("act"); t.add_argument("decisions", nargs="?"); t.add_argument("--report"); t.add_argument("--open-prs", action="store_true"); t.add_argument("--jira")
     v = sp.add_parser("serve"); v.add_argument("--report", help="a review-*.json file (default: the newest)"); v.add_argument("--port", type=int, default=8765); v.add_argument("--open", action="store_true")

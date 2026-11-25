@@ -1,6 +1,7 @@
 """Run checkout + init + plan locally in the app's OWN clone (never the user's working checkouts).
 Read-only toward GCP/TFE: init + plan only. Never apply."""
-import json, os, re, shutil, subprocess
+import collections, json, os, re, shutil, subprocess
+from . import config
 
 def _run(cmd, cwd, env=None, timeout=1800):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
@@ -55,6 +56,35 @@ def slug(url):
     return re.sub(r"[^A-Za-z0-9._-]+", "_", url)
 
 
+def _tf_dirs(root, branch):
+    r = _run(["git", "fetch", "-q", "origin", branch], root)
+    if r.returncode: raise RuntimeError("git fetch failed: " + r.stderr.strip()[:300])
+    out = _run(["git", "ls-tree", "-r", "--name-only", "origin/" + branch], root).stdout.splitlines()
+    return sorted({os.path.dirname(f) for f in out if f.endswith(".tf")})
+
+
+def locate_dir(root, branch, project):
+    """The Terraform folder of a GCP project inside a repository: a folder named after the project (anywhere, preferably under a 'terraform' folder, then the shallowest),
+    else the folder whose .tf files set `project = "<id>"`. None if neither exists."""
+    if not project: return None
+    dirs = _tf_dirs(root, branch)
+    rank = lambda d: ("terraform" not in d.lower().split("/"), d.count("/"), d)
+    named = [d for d in dirs if os.path.basename(d) == project]
+    if named: return min(named, key=rank)
+    r = _run(["git", "grep", "-l", "-E", r'(project|project_id|gcp_project)[[:space:]]*=[[:space:]]*"%s"' % re.escape(project), "origin/" + branch, "--", "*.tf"], root)
+    hits = {os.path.dirname(l.split(":", 1)[1]) for l in r.stdout.splitlines() if ":" in l}
+    return min(hits, key=rank) if hits else None
+
+
+def guess_project(root, branch, tf_dir):
+    """The GCP project id of a Terraform folder when the person left it blank: the folder name if it looks like a project id, else the project set in its .tf files."""
+    pid = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+    if pid.match(os.path.basename(tf_dir)): return os.path.basename(tf_dir)
+    r = _run(["git", "grep", "-h", "-E", r'^[[:space:]]*(project|project_id|gcp_project)[[:space:]]*=[[:space:]]*"[a-z][a-z0-9-]{4,28}[a-z0-9]"', "origin/" + branch, "--", tf_dir.rstrip("/") + "/*.tf"], root)
+    votes = collections.Counter(re.findall(r'"([a-z][a-z0-9-]{4,28}[a-z0-9])"', r.stdout))
+    return votes.most_common(1)[0][0] if votes else None
+
+
 def source(cfg_proj, workdir_root):
     """-> (git repository root, Terraform folder relative to it). With `repo_url` (+ `tf_dir`, the folder inside the repo) the app keeps its OWN clone
     under <workdir>/repos/, so nothing needs to be checked out on this machine. `tf_path` (a folder in a local checkout) still works as the fallback."""
@@ -65,7 +95,11 @@ def source(cfg_proj, workdir_root):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             r = _run(["git", "clone", "-q", "--no-checkout", url, dest], None)
             if r.returncode: raise RuntimeError("git clone %s failed: %s" % (url, r.stderr.strip()[:300]))
-        return dest, cfg_proj.get("tf_dir") or "core"
+        d = cfg_proj.get("tf_dir")
+        if not d:       # not specified: find the folder for this project in the repository
+            d = locate_dir(dest, cfg_proj.get("branch", "master"), cfg_proj.get("project", ""))
+            if not d: raise RuntimeError("no Terraform folder for %s found in %s: enter the folder in Setup" % (cfg_proj.get("project"), url))
+        return dest, d
     src = os.path.expanduser(cfg_proj["tf_path"])
     root = _run(["git", "rev-parse", "--show-toplevel"], src)
     if root.returncode: raise RuntimeError("tf_path is not inside a git repository: %s" % src)
@@ -101,7 +135,7 @@ def plan(cfg_proj, workdir_root, base_env=None, log_dir=None):
     """Returns (commit, plan_text). Raises on terraform error (exit 1) so a broken plan is never read as 'no drift'.
     Two modes: `tf_path` = plan the current origin/master of the repo that holds that directory (own worktree, GCS/any backend, monorepo ok);
     `repo_url` = plan in the app's own clone. Read-only: init (only if missing) + plan -lock=false. Never apply."""
-    tf = cfg_proj.get("terraform_bin") or shutil.which("terraform") or "terraform"
+    tf = cfg_proj.get("terraform_bin") or config.tool({}, "terraform")
     if cfg_proj.get("tf_path") or cfg_proj.get("repo_url"):
         commit, tfdir = master_tree(cfg_proj, workdir_root)
         repinned = apply_pins(cfg_proj, tfdir)
@@ -160,7 +194,7 @@ def unreadable(out):
 def known_blob(cfg_proj, base_env=None, workdir_root=None):
     """Lowercased text of the Terraform state plus all .tf files in the directory, to tell whether a resource name is
     already managed. Only works in tf_path mode. Raises if state cannot be read (never guess 'unmanaged')."""
-    tf = cfg_proj.get("terraform_bin") or shutil.which("terraform") or "terraform"
+    tf = cfg_proj.get("terraform_bin") or config.tool({}, "terraform")
     _, tfdir = master_tree(cfg_proj, workdir_root or os.path.join(os.environ.get("DRIFT_HOME") or os.path.expanduser("~/.drift-guardian"), "work"))      # the .tf files in master, matching the plan
     r = _run([tf, "state", "pull"], tfdir, dict(base_env or os.environ, TF_IN_AUTOMATION="1"))
     if r.returncode:

@@ -410,3 +410,37 @@ class SharedStore(unittest.TestCase):
 
 
 if __name__ == "__main__": unittest.main()
+
+
+class MergeDocTest(unittest.TestCase):
+    def test_rescan_replaces_only_that_project(self):
+        from drift_guardian import review
+        old = {"findings": [{"id": "a", "project": "p1"}, {"id": "b", "project": "p2"}], "projects": [{"project": "p1", "findings": 1, "error": None}, {"project": "p2", "findings": 1, "error": None}], "footer": "old."}
+        new = {"findings": [{"id": "c", "project": "p2"}, {"id": "d", "project": "p2"}], "projects": [{"project": "p2", "findings": 2, "error": None}], "generated": "Nov 24, 2026 6:00 PM ET", "footer": "new."}
+        m = review.merge_doc(old, new, "p2")
+        self.assertEqual([f["id"] for f in m["findings"]], ["a", "c", "d"])
+        self.assertEqual([(p["project"], p["findings"]) for p in m["projects"]], [("p1", 1), ("p2", 2)])
+        self.assertEqual(m["projects"][1]["scanned"], "Nov 24, 2026 6:00 PM ET"); self.assertIn("old.", m["footer"]); self.assertIn("new.", m["footer"])
+        m2 = review.merge_doc(old, dict(new, projects=[{"project": "p9", "findings": 0, "error": None}], findings=[]), "p9")
+        self.assertEqual([p["project"] for p in m2["projects"]], ["p1", "p2", "p9"])
+
+
+class WhoRowsTest(unittest.TestCase):
+    def ev(self, who, meth, res, t):
+        return {"timestamp": t, "protoPayload": {"authenticationInfo": {"principalEmail": who}, "methodName": meth, "resourceName": res}}
+
+    def test_new_resource_lists_creator_and_later_changes(self):
+        from drift_guardian import analysis
+        f = {"category": "new_in_gcp", "asset": {"assetType": "storage.googleapis.com/Bucket", "name": "//storage.googleapis.com/my-bucket"}}
+        evs = [self.ev("b@x.com", "storage.buckets.patch", "projects/_/buckets/my-bucket", "2026-11-20T10:00:00Z"),
+               self.ev("a@x.com", "storage.buckets.create", "projects/_/buckets/my-bucket", "2026-11-01T10:00:00Z"),
+               self.ev("c@x.com", "storage.buckets.create", "projects/_/buckets/other", "2026-11-02T10:00:00Z"),
+               self.ev("d@x.com", "storage.buckets.get", "projects/_/buckets/my-bucket", "2026-11-21T10:00:00Z")]
+        rows, created = analysis.who_rows(f, evs)
+        self.assertEqual([r["who"] for r in rows], ["b@x.com", "a@x.com"])      # newest first; reads and other resources are left out
+        self.assertEqual(created["who"], "a@x.com")
+
+    def test_endpoint_rejects_other_kinds(self):
+        from drift_guardian import ask
+        with self.assertRaises(ValueError): ask.who_made({"findings": [{"id": "1", "category": "env_copy_missing", "project": "p"}]}, "1")
+        with self.assertRaises(ValueError): ask.who_made({"findings": []}, "nope")
