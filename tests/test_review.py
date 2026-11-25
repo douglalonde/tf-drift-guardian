@@ -221,7 +221,7 @@ class Render(unittest.TestCase):
         F, _ = build(); F[0]["details"] = "</script><b>x</b>"
         html = htmlreport.render({"run_id": "t", "generated": "now", "findings": F, "projects": [{"project": "np-ca-merch", "findings": len(F), "error": None}], "footer": ""})
         self.assertEqual(html.count("</script>"), 2)            # the data block and the code block only
-        self.assertIn("Download decisions.json", html); self.assertIn("Edit, then add", html)
+        self.assertNotIn("Download decisions.json", html); self.assertIn("Edit, then add", html)   # export moved to the Setup page
 
 
 class Act(unittest.TestCase):

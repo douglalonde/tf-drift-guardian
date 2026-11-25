@@ -3,10 +3,28 @@ branch, then a PR is opened. NEVER applies - the normal TFE merge pipeline does 
 import json, os, re, subprocess
 from . import terraform_local
 
+CHILDREN, STOPPED = [], [False]      # running child commands, so the Stop button can kill them (including the headless Claude)
+
+
+def kill_children():
+    STOPPED[0] = True
+    for p in list(CHILDREN):
+        try:
+            if p.poll() is None: p.kill()
+        except Exception: pass
+
+
 def _sh(cmd, cwd, env=None):
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=1800, env=env)
-    if r.returncode: raise RuntimeError("%s failed: %s" % (cmd[0], (r.stderr or r.stdout)[-400:]))
-    return r.stdout
+    if STOPPED[0]: raise RuntimeError("stopped by the user")
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env); CHILDREN.append(p)
+    try: out, err = p.communicate(timeout=1800)
+    except subprocess.TimeoutExpired:
+        p.kill(); p.communicate(); raise
+    finally:
+        if p in CHILDREN: CHILDREN.remove(p)
+    if STOPPED[0]: raise RuntimeError("stopped by the user")
+    if p.returncode: raise RuntimeError("%s failed: %s" % (cmd[0], (err or out)[-400:]))
+    return out
 
 def _bitbucket_pr(repo, branch, base, title, body):
     import base64, json, re, urllib.request

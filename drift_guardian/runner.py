@@ -37,6 +37,17 @@ class Job:
         self.lines, self.plans, self.deletes, self.notes, self.prs = [], [], [], [], []
         self.key_ids, self.extra = {}, {}
         self.lock = threading.Lock()
+        self.proc, self.cancelled, self.started = None, False, time.time()
+
+    def cancel(self):
+        """Stop a plan that is still being prepared (never an apply: killing terraform apply half way can leave the state locked or half changed)."""
+        if self.state != "planning": return False
+        self.cancelled = True; codegen.kill_children()
+        p = self.proc
+        if p and p.poll() is None:
+            try: p.kill()
+            except Exception: pass
+        self.log("Stopped by the user."); return True
 
     def log(self, t):
         with self.lock:
@@ -45,14 +56,15 @@ class Job:
     def view(self, since=0):
         with self.lock:
             return {"state": self.state, "lines": self.lines[since:], "next": len(self.lines), "notes": list(self.notes), "prs": list(self.prs), "extra": dict(self.extra),
-                    "plans": [{k: v for k, v in p.items() if k in ("key", "summary", "changes", "warnings", "errors", "error", "local_branch", "targets", "applied")} for p in self.plans],
+                    "plans": [{k: v for k, v in p.items() if k in ("key", "summary", "changes", "warnings", "errors", "error", "local_branch", "targets", "applied", "published", "skipped")} for p in self.plans],
                     "deletes": [{"id": d["id"], "desc": d["desc"], "cmd": d["cmd"], "done": d.get("done")} for d in self.deletes]}
 
 
 def stream(job, cmd, cwd, env, timeout=1800):
     """Run a command, copying its output into the job log as it arrives. -> (returncode, whole output)"""
+    if job.cancelled: raise RuntimeError("stopped by the user")
     job.log("$ " + " ".join(shlex.quote(c) for c in cmd))
-    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); job.proc = p
     timer = threading.Timer(timeout, p.kill); timer.start()
     out = []
     try:
@@ -62,6 +74,12 @@ def stream(job, cmd, cwd, env, timeout=1800):
     finally:
         timer.cancel()
     return p.returncode, "".join(out)
+
+
+def current():
+    """The plan / apply / scan that holds the lock right now, newest first, or None."""
+    live = [j for j in JOBS.values() if j.state in ("planning", "applying", "deleting", "scanning")]
+    return max(live, key=lambda j: j.started) if live else None
 
 
 def own_env():
@@ -79,6 +97,7 @@ def start_plan(cfg, doc, decisions, acknowledge, reviewer, run=None):
     """Validate, record the 'don't ask again' items, and start planning in the background. Returns the Job. Raises ValueError for a bad request."""
     if not _BUSY.acquire(blocking=False):
         raise ValueError("another plan or apply is still running")
+    codegen.STOPPED[0] = False
     try:
         fm = {f["id"]: f for f in doc["findings"]}
         sel = [d for d in decisions if d.get("id") in fm and d.get("option") not in (None, "leave")]
@@ -92,6 +111,20 @@ def start_plan(cfg, doc, decisions, acknowledge, reviewer, run=None):
         _BUSY.release(); raise
     threading.Thread(target=_plan_thread, args=(job, cfg, doc, sel, ack_items, reviewer, run or stream), daemon=True).start()
     return job
+
+
+# Options that only edit the repository for a resource that GCP no longer has: nothing in GCP can change, so a terraform plan adds nothing.
+# Anything that touches a live resource (import, edit, create, delete, a stopped database that the next apply would destroy) is always planned.
+REPO_ONLY = {"remove_tf", "comment_tf"}
+
+
+def repo_only_keys(doc, sel):
+    """Project keys whose chosen items ALL only edit the Terraform code of resources that are already gone from GCP."""
+    fm = {f["id"]: f for f in doc["findings"]}; ok = {}
+    for d in sel:
+        f = fm[d["id"]]; k = f["project"] + ("|" + f["stack"] if f.get("stack") else "")
+        ok[k] = ok.get(k, True) and d["option"] in REPO_ONLY and f.get("category") == "missing_in_gcp"
+    return {k for k, v in ok.items() if v}
 
 
 def _plan_thread(job, cfg, doc, sel, ack_items, reviewer, run):
@@ -116,13 +149,14 @@ def _plan_thread(job, cfg, doc, sel, ack_items, reviewer, run):
             if tf or any(s["kind"] in ("target", "branch") for s in gcp):
                 job.key_ids.setdefault(f["project"] + ("|" + f["stack"] if f.get("stack") else ""), []).append(f["id"])
         keys = [k for k in dict.fromkeys(list(acts["tf"]) + list(targets)) if acts["tf"].get(k) or targets.get(k)]
+        skip = repo_only_keys(doc, sel)
         for key in keys:
             try:
-                _plan_one(job, cfg, pj[key], key, acts["tf"].get(key) or [], targets.get(key, []), env, run)
+                _plan_one(job, cfg, pj[key], key, acts["tf"].get(key) or [], targets.get(key, []), env, run, skip_plan=key in skip and not targets.get(key))
             except Exception as e:   # name the gap, carry on with the other projects
                 job.plans.append({"key": key, "changes": False, "summary": "", "warnings": [], "error": str(e)[:600]}); job.log("ERROR [%s]: %s" % (key, str(e)[:600]))
         has = any(p.get("changes") for p in job.plans)
-        job.state = "planned" if (has or job.deletes) else "nothing"
+        job.state = "failed" if job.cancelled else "planned" if (has or job.deletes) else "nothing"
         job.log("Planning finished." if job.state == "planned" else "Nothing to apply.")
     except Exception as e:
         job.log("ERROR: %s" % str(e)[:600]); job.state = "failed"
@@ -130,7 +164,7 @@ def _plan_thread(job, cfg, doc, sel, ack_items, reviewer, run):
         _BUSY.release()
 
 
-def _plan_one(job, cfg, cp, key, tasks, targets, env, run):
+def _plan_one(job, cfg, cp, key, tasks, targets, env, run, skip_plan=False):
     tf = config.tool(cp, "terraform")
     wd, local_branch, prep = workdir(cfg), None, None
     job.log("== %s" % key)
@@ -154,6 +188,14 @@ def _plan_one(job, cfg, cp, key, tasks, targets, env, run):
         job.log("Edits made in %s" % tfdir)
     else:
         _, tfdir = terraform_local.master_tree(dict(cp, project=cp["project"]), wd)
+    if skip_plan and prep:
+        job.log("Terraform plan skipped: these edits only comment out or remove code for resources that GCP no longer has, so nothing in GCP can change.")
+        rc, out = run(job, [tf, "fmt", "-check", "-write=false", "-no-color", "-list=false"], tfdir, env)      # syntax check only (no init, no state, no GCP); exit 2 = the files do not parse
+        if rc == 2:
+            raise RuntimeError("the edited Terraform does not parse, so it was not offered for pushing: " + out[-400:])
+        job.plans.append({"key": key, "tf": tf, "tfdir": tfdir, "changes": False, "skipped": True, "summary": "Terraform plan skipped: the edits only touch code for resources GCP no longer has. Syntax check passed.",
+                          "warnings": [], "errors": [], "targets": [], "prep": prep, "local_branch": local_branch, "cp": cp})
+        return
     repinned = terraform_local.apply_pins(cp, tfdir)          # the repo may not pin the provider: use the project's pins so the state can be read
     st, varargs = cp.get("_stack"), []
     if st:
@@ -194,7 +236,10 @@ def _apply_thread(job, cfg, publish, run, direct=False):
     env, ok = own_env(), True
     try:
         for p in job.plans:
-            if not p.get("changes") or p.get("errors"): continue      # a plan that reported errors is never applied
+            if p.get("errors"): continue      # a plan that reported errors is never applied
+            if not p.get("changes"):          # nothing for terraform to apply, but the Terraform edits (e.g. commented-out code) still have to reach the repository
+                if p.get("prep") and not _publish_plan(job, p, publish, direct): ok = False
+                continue
             job.log("== APPLY %s" % p["key"])
             rc, out = run(job, [p["tf"], "apply", "-input=false", "-no-color", PLANFILE], p["tfdir"], env)
             p["applied"] = rc == 0
@@ -214,6 +259,69 @@ def _apply_thread(job, cfg, publish, run, direct=False):
                     ok = False; job.log("Applied, but the PR was NOT opened: %s" % str(e)[:300])
             elif p.get("prep"):
                 job.log("NOTE: these resources now exist in the state but the Terraform code is only in the local branch %s (%s). Open a PR for it soon, or the next plan on master will want to remove them." % (p["local_branch"], p["tfdir"]))
+        job.state = "applied" if ok else "failed"
+    except Exception as e:
+        job.log("ERROR: %s" % str(e)[:600]); job.state = "failed"
+    finally:
+        _BUSY.release()
+
+
+def job_diffs(job_id, limit=400000):
+    """Read-only: what each plan's Terraform edits change, as `git diff` against the base commit (new files are listed too). Shown before anything is pushed."""
+    job = JOBS.get(job_id)
+    if not job: raise ValueError("unknown job")
+    skip = ":(exclude,glob)**/drift-review.tfplan"
+    out = []
+    for p in job.plans:
+        wt = (p.get("prep") or {}).get("wt")
+        if not wt or not os.path.isdir(wt): continue
+        def git(*a):
+            r = subprocess.run(["git", "-c", "core.quotepath=off"] + list(a), cwd=wt, capture_output=True, text=True, timeout=120); return r.stdout
+        stat = git("diff", "--no-color", "--stat", "HEAD", "--", ".", skip).strip()
+        diff = git("diff", "--no-color", "HEAD", "--", ".", skip)
+        new = [f for f in git("ls-files", "--others", "--exclude-standard").splitlines() if not f.endswith("drift-review.tfplan")]
+        if new: stat += ("\n" if stat else "") + "New files not in the diff below: " + ", ".join(new[:20])
+        trunc = len(diff) > limit
+        out.append({"key": p["key"], "stat": stat or "(no changes in the working copy)", "diff": diff[:limit], "truncated": trunc})
+    return out
+
+
+def _publish_plan(job, p, publish, direct):
+    """Commit one plan's Terraform edits: straight to the base branch (direct) or as a pull request. Returns True when it worked."""
+    try:
+        if direct:
+            sha = codegen.publish_direct(p["prep"]); job.log("[%s] Committed directly to %s as %s" % (p["key"], p["prep"]["base"], sha))
+        elif publish:
+            url = codegen.publish(p["cp"], p["prep"]); job.prs.append(url); job.log("[%s] PR opened: %s" % (p["key"], url))
+        else:
+            job.log("[%s] NOTE: the edits are only in the local branch %s (%s); nothing was pushed." % (p["key"], p["local_branch"], p["tfdir"])); return True
+        p["published"] = True
+        done.mark(job.run_id, job.key_ids.get(p["key"], []), "Terraform edit committed to %s" % (p["prep"]["base"] if direct else "a pull request"))
+        return True
+    except Exception as e:
+        job.log("[%s] The commit FAILED, nothing was pushed to master: %s" % (p["key"], str(e)[:400])); return False
+
+
+def start_publish(job_id, cfg, publish=False, direct=True):
+    """For a finished plan with no Terraform changes (the edits only comment code out): push the edits to master, or open a PR. No terraform apply runs."""
+    job = JOBS.get(job_id)
+    todo = [p for p in (job.plans if job else []) if p.get("prep") and not p.get("changes") and not p.get("errors") and not p.get("published")]
+    if not job or job.state != "nothing" or not todo:
+        raise ValueError("there are no Terraform edits waiting to be published")
+    if not (publish or direct):
+        raise ValueError("choose master or a pull request")
+    if not _BUSY.acquire(blocking=False):
+        raise ValueError("another plan or apply is still running")
+    job.state = "applying"
+    threading.Thread(target=_publish_thread, args=(job, todo, publish and not direct, direct), daemon=True).start()
+
+
+def _publish_thread(job, todo, publish, direct):
+    try:
+        ok = True
+        for p in todo:
+            job.log("== PUBLISH %s (no terraform apply: the plan had no changes)" % p["key"])
+            ok = _publish_plan(job, p, publish, direct) and ok
         job.state = "applied" if ok else "failed"
     except Exception as e:
         job.log("ERROR: %s" % str(e)[:600]); job.state = "failed"

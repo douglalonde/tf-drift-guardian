@@ -166,14 +166,30 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
             if self.path.split("?")[0] == "/auth":     # is the person's Google login still good? (the page shows a sign-in popup when not)
                 if not authorized(self.headers, self.server.server_port, token):
                     return self._send(403, json.dumps({"error": "forbidden"}))
-                return self._send(200, json.dumps(auth.check()))
+                return self._send(200, json.dumps(auth.status()))
             if self.path.split("?")[0] == "/job":      # progress of a plan / apply started from the confirm page
                 if not authorized(self.headers, self.server.server_port, token):
                     return self._send(403, json.dumps({"error": "forbidden"}))
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                if q.get("current"):       # which job holds the lock now (the page lost its handle on it)
+                    c = runner.current()
+                    return self._send(200, json.dumps({"job": c.id, "state": c.state, "age": int(time.time() - c.started)} if c else {"job": None}))
                 j = runner.JOBS.get((q.get("id") or [""])[0])
                 if not j: return self._send(404, json.dumps({"error": "unknown job"}))
                 return self._send(200, json.dumps(j.view(int((q.get("since") or ["0"])[0]))))
+            if self.path.split("?")[0] in ("/signin", "/signin/state"):      # the tab that is opened at once for a Google sign-in; it follows the link as soon as gcloud has it
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                host_ok = self.headers.get("Host") in ("127.0.0.1:%d" % self.server.server_port, "localhost:%d" % self.server.server_port)
+                if not host_ok or not hmac.compare_digest((qs.get("t") or [""])[0], token):
+                    return self._send(403, json.dumps({"error": "forbidden"}))
+                if self.path.startswith("/signin/state"):
+                    return self._send(200, json.dumps({"url": auth.STATE["url"], "running": auth.STATE["running"], "msg": auth.STATE["msg"]}))
+                return self._send(200, auth.HOLDING, "text/html")
+            if self.path.split("?")[0] == "/job/diff":      # the Terraform edits of a finished plan, before they are pushed
+                if not authorized(self.headers, self.server.server_port, token):
+                    return self._send(403, json.dumps({"error": "forbidden"}))
+                try: return self._send(200, json.dumps({"diffs": runner.job_diffs((urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("id") or [""])[0])}))
+                except ValueError as e: return self._send(404, json.dumps({"error": str(e)}))
             if self.path.split("?")[0] == "/setup/tools":
                 if not authorized(self.headers, self.server.server_port, token):
                     return self._send(403, json.dumps({"error": "forbidden"}))
@@ -184,6 +200,14 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
                     return self._send(403, json.dumps({"error": "forbidden"}))
                 try: return self._send(200, json.dumps({"projects": webconfig.gcp_projects(config.tool(cfg, "gcloud"), acks.own_login_env())}))
                 except Exception as e: return self._send(500, json.dumps({"error": str(e)[:300]}))
+            if self.path.split("?")[0] == "/setup/decisions":      # what the Setup page needs to export the choices made on the report page
+                if not authorized(self.headers, self.server.server_port, token):
+                    return self._send(403, json.dumps({"error": "forbidden"}))
+                if not cur(): return self._send(200, json.dumps({"run_id": None}))
+                d = done.annotate(acks.annotate(_only_configured(json.load(open(cur())))))
+                keep = ("id", "project", "category", "title", "dhash", "ack", "env_copies")
+                fs = [dict({k: f.get(k) for k in keep}, options=[{k: o.get(k) for k in ("key", "edit", "copies")} for o in f.get("options", [])]) for f in d.get("findings", [])]
+                return self._send(200, json.dumps({"run_id": d.get("run_id"), "generated": d.get("generated"), "reviewer": d.get("reviewer"), "findings": fs}))
             if self.path.split("?")[0] not in ("/", "/setup") or self.headers.get("Host") not in ("127.0.0.1:%d" % self.server.server_port, "localhost:%d" % self.server.server_port):
                 return self._send(404, "not found", "text/plain")
             if self.path.split("?")[0] == "/setup":
@@ -192,7 +216,7 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
                 self.send_response(302); self.send_header("Location", "/setup"); self.end_headers(); return
             self._send(200, htmlreport.render(done.annotate(acks.annotate(_only_configured(json.load(open(cur()))))), ask={"token": token, "projects": [p.get("project") for p in webconfig.read().get("projects", []) if p.get("enabled", True) is not False]}), "text/html")
         def do_POST(self):
-            if self.path not in ("/ask", "/ack", "/plan", "/apply", "/delete", "/reauth", "/who", "/setup/tool", "/setup/save", "/setup/scan", "/scan") or not authorized(self.headers, self.server.server_port, token):
+            if self.path not in ("/ask", "/ack", "/plan", "/cancel", "/apply", "/publish", "/delete", "/reauth", "/who", "/setup/tool", "/setup/save", "/setup/scan", "/scan") or not authorized(self.headers, self.server.server_port, token):
                 return self._send(403, json.dumps({"error": "forbidden"}))
             try:
                 n = int(self.headers.get("Content-Length", "0"))
@@ -223,7 +247,12 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
                     return self._send(200, json.dumps(who_made(json.load(open(cur())), str(q.get("id", "")), run)))
                 if self.path == "/reauth":
                     page = {"gcloud": bool(q["gcloud"]), "adc": bool(q["adc"])} if "gcloud" in q and "adc" in q else None        # what the page already found out
-                    auth.start_reauth(force=bool(q.get("force")), now=page)
+                    auth.start_reauth(force=bool(q.get("force")), now=page, holding="http://127.0.0.1:%d/signin?t=%s" % (self.server.server_port, token))
+                    return self._send(200, json.dumps({"ok": True}))
+                if self.path == "/cancel":
+                    j = runner.JOBS.get(str(q.get("job", "")))
+                    if not j: raise ValueError("unknown job")
+                    if not j.cancel(): raise ValueError("this job is %s; only a plan that is still being prepared can be stopped" % j.state)
                     return self._send(200, json.dumps({"ok": True}))
                 if self.path == "/plan":     # confirm page: record the ignores, then plan the ticked items
                     st = auth.check()
@@ -233,6 +262,9 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
                     return self._send(200, json.dumps({"job": j.id}))
                 if self.path == "/apply":
                     runner.start_apply(str(q.get("job", "")), cfg, bool(q.get("publish")), direct=bool(q.get("direct")))
+                    return self._send(200, json.dumps({"ok": True}))
+                if self.path == "/publish":
+                    runner.start_publish(str(q.get("job", "")), cfg, bool(q.get("publish")), direct=bool(q.get("direct")))
                     return self._send(200, json.dumps({"ok": True}))
                 if self.path == "/delete":
                     runner.start_delete(str(q.get("job", "")), cfg, set(q.get("ids") or []))

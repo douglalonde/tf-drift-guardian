@@ -71,6 +71,71 @@ class T(unittest.TestCase):
             runner.start_apply(j.id, self.cfg, False, run, direct=True); wait(j, ("applying",))
             pd.assert_called_once_with(prep); self.assertEqual(j.state, "applied"); self.assertTrue(any("directly to master" in l for l in j.lines))
 
+    def _nochange_job(self, **plan):
+        prep = {"base": "master", "branch": "b", "wt": "/w", "title": "t", "body": "", "tfdir": "/x", "targets": []}
+        j = runner.Job("t"); runner.JOBS[j.id] = j; j.state = "nothing"
+        j.plans = [dict({"key": "np-ca-merch", "changes": False, "prep": prep, "cp": {}, "local_branch": "b", "tfdir": "/x"}, **plan)]
+        return j, prep
+
+    def test_edits_with_no_terraform_changes_are_pushed_only_on_request(self):
+        j, prep = self._nochange_job()
+        with mock.patch.object(codegen, "publish_direct", return_value="abc123") as pd:
+            pd.assert_not_called()
+            runner.start_publish(j.id, self.cfg, False, True); wait(j, ("applying",))
+            pd.assert_called_once_with(prep); self.assertEqual(j.state, "applied"); self.assertTrue(j.plans[0]["published"])
+            with self.assertRaises(ValueError): runner.start_publish(j.id, self.cfg, False, True)      # only once
+
+    def test_diff_is_read_only_and_shows_the_edit(self):
+        import subprocess, tempfile
+        d = tempfile.mkdtemp(); g = lambda *a: subprocess.run(["git"] + list(a), cwd=d, check=True, capture_output=True)
+        g("init", "-q"); g("config", "user.email", "a@b.c"); g("config", "user.name", "t"); open(d + "/m.tf", "w").write('resource "a" "b" {}\n'); g("add", "."); g("commit", "-qm", "x")
+        open(d + "/m.tf", "w").write('# resource "a" "b" {}\n'); open(d + "/drift-review.tfplan", "w").write("bin")
+        j, prep = self._nochange_job(); prep["wt"] = d
+        out = runner.job_diffs(j.id)
+        self.assertEqual(len(out), 1); self.assertIn('-resource "a" "b"', out[0]["diff"]); self.assertIn('+# resource "a" "b"', out[0]["diff"]); self.assertNotIn("tfplan", out[0]["diff"])
+        self.assertEqual(subprocess.run(["git", "log", "--oneline"], cwd=d, capture_output=True, text=True).stdout.count("\n"), 1)     # nothing was committed
+        with self.assertRaises(ValueError): runner.job_diffs("nope")
+
+    def _gone_doc(self, category="missing_in_gcp"):
+        d = doc(); d["findings"][0].update(category=category, options=[{"key": "comment_tf"}, {"key": "remove_tf"}, {"key": "leave"}]); return d
+
+    def test_plan_skipped_when_items_only_edit_repo_for_resources_gone_from_gcp(self):
+        run = FakeRun(); prep = {"base": "master", "branch": "b", "wt": "/w", "title": "t", "body": "", "tfdir": "/x", "targets": []}
+        with mock.patch.object(codegen, "prepare_batch", return_value=prep):
+            j = runner.start_plan(self.cfg, self._gone_doc(), [{"id": "a", "option": "comment_tf"}], [], "me", run); wait(j, ("planning",))
+        self.assertEqual(j.state, "nothing"); self.assertFalse(any("plan" in c for c in run.calls)); self.assertTrue(any("fmt" in c for c in run.calls))
+        self.assertTrue(j.view()["plans"][0]["skipped"]); self.assertEqual(j.view()["plans"][0]["local_branch"], j.plans[0]["local_branch"])
+
+    def test_plan_still_runs_for_other_items_or_other_categories(self):
+        prep = {"base": "master", "branch": "b", "wt": "/w", "title": "t", "body": "", "tfdir": "/x", "targets": []}
+        os.makedirs(os.path.join(self.m[0].return_value[1], ".terraform"))
+        for dd, sel in ((self._gone_doc("stopped_db"), [{"id": "a", "option": "comment_tf"}]),                 # the next apply would destroy a live database
+                        (self._gone_doc(), [{"id": "a", "option": "comment_tf"}, {"id": "b", "option": "gcp_to_tf"}])):   # a GCP change in the same project
+            run = FakeRun(rc_plan=0)
+            with mock.patch.object(codegen, "prepare_batch", return_value=prep):
+                j = runner.start_plan(self.cfg, dd, sel, [], "me", run); wait(j, ("planning",))
+            self.assertTrue(any("plan" in c for c in run.calls)); self.assertFalse(j.plans[0].get("skipped"))
+
+    def test_skipped_plan_with_unparsable_edit_is_not_offered(self):
+        class Bad(FakeRun):
+            def __call__(self, job, cmd, cwd, env, timeout=0):
+                return (2, "Error: Unclosed configuration block") if "fmt" in cmd else FakeRun.__call__(self, job, cmd, cwd, env)
+        prep = {"base": "master", "branch": "b", "wt": "/w", "title": "t", "body": "", "tfdir": "/x", "targets": []}
+        with mock.patch.object(codegen, "prepare_batch", return_value=prep):
+            j = runner.start_plan(self.cfg, self._gone_doc(), [{"id": "a", "option": "comment_tf"}], [], "me", Bad()); wait(j, ("planning",))
+        self.assertTrue(j.plans[0].get("error")); self.assertFalse(j.plans[0].get("skipped"))
+
+    def test_failed_push_is_reported_not_forced(self):
+        j, _ = self._nochange_job()
+        with mock.patch.object(codegen, "publish_direct", side_effect=RuntimeError("protected branch")):
+            runner.start_publish(j.id, self.cfg, False, True); wait(j, ("applying",))
+        self.assertEqual(j.state, "failed"); self.assertFalse(j.plans[0].get("published")); self.assertTrue(any("FAILED" in l for l in j.lines))
+
+    def test_publish_refused_for_plans_with_errors_or_changes(self):
+        for extra in ({"errors": ["boom"]}, {"changes": True}):
+            j, _ = self._nochange_job(**extra)
+            with self.assertRaises(ValueError): runner.start_publish(j.id, self.cfg, False, True)
+
     def test_parse_targets(self):
         self.assertEqual(codegen.parse_targets('done\nTARGETS: ["google_storage_bucket.a", "x; rm -rf"]'), ["google_storage_bucket.a"][:1] if False else ["google_storage_bucket.a"])
         self.assertEqual(codegen.parse_targets("no line"), [])
@@ -100,15 +165,15 @@ class AuthT(unittest.TestCase):
         from drift_guardian import auth
         calls = []
         class R:
-            def __init__(s, rc, out=""): s.returncode, s.stdout, s.stderr = rc, out, ""
+            def __init__(s, rc, out="", err=""): s.returncode, s.stdout, s.stderr = rc, out, err
         def run(cmd, **k):
-            calls.append(cmd[1:]); return R(1) if cmd[1:3] == ["auth", "application-default"] and "print-access-token" in cmd else R(0, "tok")
+            calls.append(cmd[1:]); return R(1, "", "Your default credentials were not found. Run: gcloud auth application-default login") if cmd[1:3] == ["auth", "application-default"] and "print-access-token" in cmd else R(0, "tok")
         with mock.patch.object(acks, "account", return_value="me@x"):
             st = auth.check(run)
         self.assertEqual((st["gcloud"], st["adc"]), (True, False))
         calls.clear(); auth.STATE["running"] = False
         def run2(cmd, **k): calls.append(cmd[1:]); return None
-        auth.start_reauth(run2, now=st, login=lambda g, a, e: run2([g] + a) and (0, 'ok'))
+        auth.start_reauth(run2, now=st, login=lambda g, a, e, open_real=True: run2([g] + a) and (0, 'ok'))
         for _ in range(100):
             if not auth.STATE["running"]: break
             time.sleep(0.02)
@@ -360,7 +425,7 @@ class ReauthFastTest(unittest.TestCase):
         calls = []
         auth.LAST.update(at=time.time(), v={"gcloud": True, "adc": False}); auth.STATE.update(running=False, msg="", url="")
         done = threading.Event()
-        def login(g, args, env): calls.append(args); done.set(); return 0, ""
+        def login(g, args, env, open_real=True): calls.append(args); done.set(); return 0, ""
         def boom(*a, **k): raise AssertionError("must not run another check")
         auth.start_reauth(run=boom, login=login)
         self.assertTrue(done.wait(5)); self.assertEqual(calls, [["auth", "application-default", "login"]])      # only the broken login is signed in
@@ -374,7 +439,7 @@ class ReauthReturnsAtOnceTest(unittest.TestCase):
         auth.STATE.update(running=False, msg="", url=""); auth.LAST.update(at=0, v=None)
         started = threading.Event(); calls = []
         def slow_run(*a, **k): time.sleep(2); raise RuntimeError("no check expected when the page says what is broken")
-        def login(g, args, env): calls.append(args); started.set(); return 0, ""
+        def login(g, args, env, open_real=True): calls.append(args); started.set(); return 0, ""
         t = time.time(); auth.start_reauth(run=slow_run, now={"gcloud": True, "adc": False}, login=login); took = time.time() - t
         self.assertLess(took, 0.5); self.assertTrue(started.wait(5)); self.assertEqual(calls, [["auth", "application-default", "login"]])
         time.sleep(0.2)
