@@ -1,5 +1,59 @@
 # tf-drift-guardian
 
+Compares what is **really deployed in GCP** with what your **Terraform code on `master`** says, shows every difference on one web page, and lets you fix each one: bring it into Terraform, change Terraform to match, change GCP to match, remove it, or ignore it. Nothing is changed until you review a `terraform plan` and confirm.
+
+## Quick start: use it from the web page (no prior knowledge needed)
+
+**1. Install once** (macOS or Linux; about 10 minutes). You need `git`, `python3` (3.9 or newer), [Terraform](https://developer.hashicorp.com/terraform/install), [gcloud](https://cloud.google.com/sdk/docs/install), and SSH access to your Git host (try `git ls-remote git@bitbucket.org:thdca/merchdevops.git`). The `claude` CLI ([Claude Code](https://docs.claude.com/en/docs/claude-code)) is needed for the "Add to Terraform / Edit" steps, which write the Terraform code for you. You do **not** need any Terraform repository checked out: the tool keeps its own clones under `~/.drift-guardian/work`.
+```
+git clone git@bitbucket.org:thdca/tf-drift-guardian.git
+cd tf-drift-guardian
+pip3 install -r requirements.txt        # only needed for the Slack workflow; the web page itself uses just the Python standard library
+gcloud auth login
+gcloud auth application-default login
+```
+**2. Start it**
+```
+python3 -m drift_guardian.review serve --open
+```
+Your browser opens http://127.0.0.1:8765/ (only your own computer can reach it). Leave the terminal window open while you use the page; press Ctrl-C there to stop it. Starting it again is safe, but **a restart ends any run in progress** (the page then says "The server was restarted, so this run was lost"; nothing is applied by a lost run, reload and run it again).
+
+**3. First launch: the Setup page.** It opens by itself the first time (and any time later from the gear icon at the top right).
+- Add each Terraform project: the **GCP project id**, the **Git repository URL** and the **folder inside it** that holds the Terraform (**Scan repository** lists the Terraform folders it finds in a repository), and the branch (normally `master`). Tick or untick **enabled** to include or skip a project.
+- Use **+ Add a project** for each one, then **Save and run a scan now**. A scan reads every enabled project (a few minutes per project; the progress is shown) and builds the report. Scan again whenever you want a fresh comparison.
+
+**4. Read the report.** Each project lists its findings in sections: *in GCP but not in Terraform*, *in both but different*, *in Terraform but not in GCP*, and missing or different dev / qa / qp copies. Open a finding to see the details. The **Ask Claude** box under a finding answers questions about it (read-only). For each finding pick one option, for example *Add to Terraform*, *Edit Terraform*, *Edit GCP*, *Remove from GCP*, or leave it. Each choice says which system it changes: **Terraform** or **GCP**. Tick **Don't ask again** (with a note) to hide a finding you accept; it is recorded with your name and can be shown again with *Show acknowledged and completed*.
+
+**5. Review & apply.** Press **Review & apply…**.
+- The list shows only the items you chose, grouped *Add / Edit / Remove / Ignore* and labelled with the system they affect (for example "Add to Terraform (5)"). Everything is ticked; untick any you want to leave out, or use **Select all**. Items already done are hidden.
+- **Confirm** starts the work: for items that change Terraform, Claude writes the code in a local, throwaway copy of the repository (nothing is pushed yet), then `terraform plan` runs for just those resources and the output is shown live.
+- Read the plan. If it contains **errors, the tool does not offer apply** and explains them. A plan that would destroy or replace something is called out.
+- Choose how to publish, then **Apply**:
+  - **Push directly to master** (the default): the code is committed to `master` and the saved plan is applied.
+  - **Push to a feature branch and create a pull request**: use this if your repository needs review before merging.
+- Removing something from GCP is a separate, unticked `gcloud ... delete` step that runs only when you tick it and press its button.
+- Import statements never end up in the repository: they are used only to run the plan and are removed before the commit.
+
+**6. If Google sign-in expires** a popup appears with a **Sign in** button; it opens your browser. Complete the sign-in and the popup closes. Everything the page does uses **your own** Google login, so you can only do what your account is allowed to do.
+
+**Check before you apply:** the plan runs against the whole Terraform folder, so it also shows any unrelated pending change in that folder. If the plan contains changes you did not choose, do not apply: cancel and get the folder clean first.
+
+**Troubleshooting**
+| Symptom | What to do |
+|---|---|
+| Page says "forbidden" or "server was restarted" | Reload the page (Cmd/Ctrl-R). The page and server must come from the same start. |
+| "Another job is still running" | One scan/plan runs at a time. Wait for it to finish. |
+| Sign-in popup opens no browser window | Run `gcloud auth login` and `gcloud auth application-default login` in a terminal, then press the popup's button again. |
+| A project fails with a permission error | Your Google account needs to read that project and its Terraform state bucket (Viewer plus read on the state bucket). The scan names every project it could not read; it never treats a failure as "no drift". |
+| Plan shows "state was written by a newer provider" or decode warnings | Pin the Google provider in the project's Terraform (`required_providers`), or set `provider_pins` for the project in `config.json`. |
+| Everything is empty | No project is enabled, or no scan has run yet: open the gear icon, add a project, Save and run a scan now. |
+| Start over | Stop the server and delete `~/.drift-guardian/config.json` to get the Setup page again (reports and clones in the same folder are safe to delete). |
+
+Everything of yours lives in `~/.drift-guardian` (set `DRIFT_HOME` to move it). Nothing personal is stored in this repository.
+
+The rest of this file is reference for the scheduled Slack workflow, the report options and the config file.
+
+## Slack workflow (optional, scheduled)
 Finds GCP changes made by hand (outside Terraform), asks the person who made each one whether to keep it, and opens a Terraform PR if they say yes. It never runs `terraform apply`.
 
 ## How it works
@@ -22,7 +76,7 @@ Finds GCP changes made by hand (outside Terraform), asks the person who made eac
 An unanswered question stays open and is not asked again.
 
 ## Set up (about 10 minutes)
-You need: Python 3, git, [Terraform](https://developer.hashicorp.com/terraform/install), [gcloud](https://cloud.google.com/sdk/docs/install), a clone of the Terraform repo you want checked, and (for the *Make permanent* PRs) the `claude` CLI.
+You need: Python 3, git, [Terraform](https://developer.hashicorp.com/terraform/install), [gcloud](https://cloud.google.com/sdk/docs/install), and (for the *Make permanent* PRs) the `claude` CLI.
 
 ```
 git clone git@bitbucket.org:thdca/tf-drift-guardian.git && cd tf-drift-guardian

@@ -128,7 +128,7 @@ document.getElementById('cp').onclick=async()=>{try{await navigator.clipboard.wr
 if(ASK)document.getElementById('gear').style.display='';const rb=document.getElementById('rb'),OPT=D.groups||{},GN={add:'Add',edit:'Edit',remove:'Remove',ignore:"Ignore (don't ask again)"};
 rb.disabled=!ASK;if(!ASK)rb.title='Start the page with  python3 -m drift_guardian.review serve  to plan and apply from here';
 const api=async(path,body)=>{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Ask-Token':ASK.token},body:JSON.stringify(body)});const j=await r.json();if(r.status===403)throw new Error('This page is out of date (the server was restarted since it was opened). Reload the page (Cmd+R) and try again.');if(!r.ok){if(AUTHRE.test(j.error||'')){authCheck(j.error);throw new Error('Waiting for Google sign-in: use the popup.')}throw new Error(j.error||r.status)}return j};
-const poll=(job,log,stop,from)=>new Promise(res=>{let n=from||0;const tick=async()=>{try{const r=await fetch('/job?id='+job+'&since='+n,{headers:{'X-Ask-Token':ASK.token}});const j=await r.json();
+const poll=(job,log,stop,from)=>new Promise(res=>{let n=from||0;const tick=async()=>{try{const r=await fetch('/job?id='+job+'&since='+n,{headers:{'X-Ask-Token':ASK.token}});if(r.status===403||r.status===404){log.textContent+='\nThe server was restarted, so this run was lost (nothing was applied by it). Reload the page (Cmd+R) and run it again.\n';return res({state:'lost',lines:[],plans:[],deletes:[],notes:[],prs:[],next:n})}const j=await r.json();
   if(j.lines&&j.lines.length){log.textContent+=j.lines.join('\n')+'\n';log.scrollTop=log.scrollHeight}n=j.next||n;if(stop(j.state))return res(j)}catch(e){}setTimeout(tick,1000)};tick()});
 function openReview(){
   const items=[];
@@ -150,7 +150,7 @@ function openReview(){
     const log=el('pre',{class:'log'});view.append(el('h3',{text:'Plan'}),log);
     let job;try{job=(await api('/plan',{run_id:D.run_id,reviewer:me.value.trim(),decisions:pick.filter(i=>i.d).map(i=>i.d),acknowledge:pick.filter(i=>i.a).map(i=>i.a)})).job}
     catch(e){view.append(el('div',{class:'danger',text:String(e.message||e)}),el('div',{class:'btns'},el('button',{class:'alt',text:'Close',onclick:close})));return}
-    const j=await poll(job,log,s=>s!=='planning');afterPlan(job,j,view,close)}}
+    const j=await poll(job,log,s=>s!=='planning');if(j.state==='lost'){view.append(el('div',{class:'btns'},el('button',{class:'alt',text:'Close',onclick:close})));return}afterPlan(job,j,view,close)}}
 function afterPlan(job,j,view,close){
   const out=el('div');view.append(out);j.notes.forEach(n=>out.append(el('div',{class:'warn',text:'Note: '+n})));
   out.append(el('h3',{text:'Result of the plan'}));
@@ -171,7 +171,7 @@ function afterPlan(job,j,view,close){
     
     const yes=el('button',{class:'stop',text:'Yes, run terraform apply'});yes.onclick=async()=>{btns.remove();const log=el('pre',{class:'log'});out.append(el('h3',{text:'Apply'}),log);
       try{await api('/apply',{job,publish:pub.checked,direct:dir.checked})}catch(e){out.append(el('div',{class:'danger',text:String(e.message||e)}));return}
-      const r=await poll(job,log,s=>s!=='applying',j.next);out.append(el('div',{class:r.state==='applied'?'':'danger',text:r.state==='applied'?'Apply finished.':'Apply finished WITH ERRORS: read the log above.'}));r.prs.forEach(u=>out.append(el('div',{text:'PR: '+u})));delCard(job,r,out,close)};
+      const r=await poll(job,log,s=>s!=='applying',j.next);if(r.state==='lost'){out.append(el('div',{class:'btns'},el('button',{class:'alt',text:'Close',onclick:close})));return}out.append(el('div',{class:r.state==='applied'?'':'danger',text:r.state==='applied'?'Apply finished.':'Apply finished WITH ERRORS: read the log above.'}));r.prs.forEach(u=>out.append(el('div',{text:'PR: '+u})));delCard(job,r,out,close)};
     btns.append(yes,el('button',{class:'alt',text:'No, do not apply',onclick:()=>done('Not applied. The saved plan is discarded when you close this.')}))}
   else if(j.deletes.length)delCard(job,j,out,close);else btns.append(el('button',{class:'alt',text:'Close',onclick:close}));
   if(can&&j.deletes.length)btns.append(el('span',{class:'mut',text:'GCP deletes are offered after this step.'}));
