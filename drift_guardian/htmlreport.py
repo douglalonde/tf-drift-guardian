@@ -37,7 +37,7 @@ footer{color:var(--mut);font-size:12px;margin:24px 0 60px}
 <header><div class="wrap">
 <h1>Terraform drift review</h1>
 <div class="mut" id="sub"></div>
-<div class="bar"><select id="fp"></select><select id="fc"></select><input id="q" type="search" placeholder="Filter by name" size="22">
+<div class="bar"><select id="fp"></select><span style="position:relative"><button class="alt" id="fcb" aria-haspopup="true" aria-expanded="false" title="Choose which categories are listed"></button><div id="fcm" style="display:none;position:absolute;left:0;top:100%;margin-top:6px;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;min-width:280px;z-index:30;box-shadow:0 6px 20px rgba(0,0,0,.35)"></div></span><input id="q" type="search" placeholder="Filter by name" size="22">
 <label class="mut"><input type="checkbox" id="sa"> Show acknowledged and completed (<span id="san"></span>)</label>
 <input id="me" type="text" placeholder="Your name" size="16" title="Recorded with every Don't ask again">
 <span class="mut" id="count"></span><span style="flex:1"></span>
@@ -61,9 +61,21 @@ if(ASK)D.findings.forEach(f=>{const s=st(f);s.ack=!!f.ack;s.note=f.ack?f.ack.not
 D.findings.forEach(f=>{if(f.done)st(f).option='leave'});document.getElementById('san').textContent=D.findings.filter(f=>f.ack||f.done).length;
 if(D.ack_error)document.getElementById('sub').after(el('div',{class:'danger',text:D.ack_error}));
 document.getElementById('sub').textContent='Generated '+D.generated+'  |  '+D.projects.map(p=>p.project+': '+(p.error?'NOT SCANNED':p.findings+' findings')+(p.scanned?' (scanned '+p.scanned+')':'')).join('  |  ');
-const fp=document.getElementById('fp'),fc=document.getElementById('fc'),q=document.getElementById('q');
+const fp=document.getElementById('fp'),q=document.getElementById('q');
+const ROW='display:flex;gap:8px;align-items:center;padding:4px 0;cursor:pointer';
+const CATKEYS=Object.keys(D.categories),CATDEF=['changed','missing_in_gcp'].filter(k=>CATKEYS.includes(k));
+let CATSEL=new Set(CATDEF);try{const s=JSON.parse(localStorage.getItem('catsel-v1')||'null');if(Array.isArray(s))CATSEL=new Set(s.filter(k=>CATKEYS.includes(k)))}catch(e){}
+const fc={addEventListener(){},get value(){return ''}},fcb=document.getElementById('fcb'),fcm=document.getElementById('fcm');
+function catLabel(){return CATSEL.size===CATKEYS.length?'All categories':CATSEL.size?(CATSEL.size===1?D.categories[[...CATSEL][0]]:CATSEL.size+' categories'):'No categories'}
+function catMenu(){fcb.textContent=catLabel()+' \u25BE';fcm.replaceChildren(el('div',{style:'display:flex;gap:6px;margin-bottom:6px'},
+    el('button',{class:'alt',text:'Select all',onclick:()=>setCats(CATKEYS)}),el('button',{class:'alt',text:'None',onclick:()=>setCats([])}),el('button',{class:'alt',text:'Default',onclick:()=>setCats(CATDEF)})),
+  ...CATKEYS.map(k=>{const cb=el('input',{type:'checkbox'});cb.checked=CATSEL.has(k);cb.onchange=()=>{cb.checked?CATSEL.add(k):CATSEL.delete(k);setCats([...CATSEL],true)};
+    return el('label',{style:ROW},cb,D.categories[k]+'  ('+D.findings.filter(f=>f.category===k).length+')')}))}
+function setCats(list,keep){CATSEL=new Set(list);try{localStorage.setItem('catsel-v1',JSON.stringify([...CATSEL]))}catch(e){}fcb.textContent=catLabel()+' \u25BE';if(!keep)catMenu();render()}
+fcb.onclick=e=>{e.stopPropagation();const o=fcm.style.display==='none';fcm.style.display=o?'block':'none';fcb.setAttribute('aria-expanded',String(o))};
+document.addEventListener('click',e=>{if(!fcm.contains(e.target)&&e.target!==fcb){fcm.style.display='none';fcb.setAttribute('aria-expanded','false')}});
 fp.append(el('option',{value:'',text:'All projects'}),...D.projects.map(p=>el('option',{value:p.project,text:p.project})));
-fc.append(el('option',{value:'',text:'All categories'}),...Object.entries(D.categories).map(([k,v])=>el('option',{value:k,text:v})));
+catMenu();
 function card(f){
   const s=st(f),c=el('article',{class:'card'+(f.ack?' acked':'')+(s.option!=='leave'?' chosen':''),id:'f-'+f.id,'data-p':f.project,'data-c':f.category,'data-t':(f.title+' '+(f.name||'')).toLowerCase()});
   const bits=[f.project,f.tf_type||''];if(f.who)bits.push('created by '+f.who);if((f.found_in||[]).length)bits.push('name found in Terraform code');if(f.when)bits.push(f.when_et||f.when);
@@ -115,22 +127,72 @@ function card(f){
       cp.append(el('div',{class:'row'},cb,el('b',{text:e.env}),nm,e.warn?el('span',{class:'pill danger',text:e.warn}):null,e.source&&f.category==='env_copy_missing'?el('span',{class:'pill',text:'copy of '+e.source}):null))})}
   c.append(ob,ed,cp);sync();return c}
 function render(){
-  const m=document.getElementById('main');m.replaceChildren();
+  const m=document.getElementById('main');m.replaceChildren();BARS=[];
   for(const[k,label]of Object.entries(D.categories)){
-    const fs=D.findings.filter(f=>f.category===k&&(sa.checked||!(f.ack||f.done))&&(!fp.value||f.project===fp.value)&&(!fc.value||f.category===fc.value)&&(!q.value||(f.title+' '+(f.name||'')).toLowerCase().includes(q.value.toLowerCase())));
-    if(!fs.length&&(fc.value&&fc.value!==k))continue;
+    const fs=sortFound(D.findings.filter(f=>f.category===k&&(sa.checked||!(f.ack||f.done))&&(!fp.value||f.project===fp.value)&&(!q.value||(f.title+' '+(f.name||'')).toLowerCase().includes(q.value.toLowerCase()))));
+    if(!CATSEL.has(k))continue;
     const d=el('details',{class:'cat',open:k!=='env_copy_differs'},el('summary',{text:label+'  ('+fs.length+')'}));
-    if(!fs.length)d.append(el('div',{class:'mut',text:'Nothing found.'}));fs.forEach(f=>d.append(card(f)));
+    if(!fs.length)d.append(el('div',{class:'mut',text:'Nothing found.'}));if(fs.length>1)d.append(bulkBar(fs,label));fs.forEach(f=>d.append(card(f)));
     if(k==='env_copy_differs')d.append(el('div',{class:'mut',text:'Heuristic: copies legitimately differ in size, replicas and so on. Review before choosing.'}));
     m.append(d)}
-  D.projects.filter(p=>p.error).forEach(p=>m.prepend(el('div',{class:'card'},el('b',{class:'danger',text:p.project+' could not be scanned: '}),p.error)));
+  if(!CATSEL.size)m.append(el('div',{class:'mut',text:'No categories are selected. Use the categories menu above.'}));
+  D.projects.filter(p=>p.error&&(!fp.value||p.project===fp.value)).forEach(p=>m.prepend(errEl(p)));
+  {const ft=document.getElementById('foot'),its=D.footer_items;ft.replaceChildren();
+    if(its)its.filter(i=>!fp.value||i.project===null||i.project===fp.value).forEach(i=>ft.append(noteEl(i)));
+    else ft.append(el('div',{text:D.footer}))}
   count()}
+const PORD=Object.fromEntries(D.projects.map((p,i)=>[p.project,i]));
+/* the order of the projects menu, then the order the resources appear in the Terraform files (file name, then line); items with no place in the code (they exist only in GCP) follow in the order they were found */
+function sortFound(a){return a.map((f,i)=>[f,i]).sort((x,y)=>{const a=x[0],b=y[0],pa=PORD[a.project]??999,pb=PORD[b.project]??999;if(pa!==pb)return pa-pb;
+  if(a.src&&b.src){if(a.src[0]!==b.src[0])return a.src[0]<b.src[0]?-1:1;if(a.src[1]!==b.src[1])return a.src[1]-b.src[1]}else if(a.src||b.src)return a.src?-1:1;return x[1]-y[1]}).map(x=>x[0])}
+function bulkBar(fs,label){
+  const first=()=>fs.find(f=>st(f).option!=='leave'),btn=el('button',{class:'alt'}),note=el('span',{class:'mut',style:'margin-left:8px'}),
+    bar=el('div',{style:'margin:6px 0 10px'},btn,note);
+  const upd=()=>{const f=first();btn.textContent='Apply to all in this category ('+(fs.length-1)+' others)';
+    note.textContent=f?'uses the choice made on the first chosen item: '+f.title.slice(0,60):'first choose an option on one item; that choice is what gets applied'};
+  BARS.push(upd);upd();
+  btn.onclick=()=>{const src=first();
+    if(!src){alert('Choose an option on one item first. The first item you have chosen for decides what is applied to the others.');return}
+    const op=src.options.find(x=>x.key===st(src).option),targets=fs.filter(f=>f!==src&&f.options.some(x=>x.key===op.key)),skipped=fs.length-1-targets.length,
+      replaced=targets.filter(f=>st(f).option!=='leave'&&st(f).option!==op.key).length,byP={};targets.forEach(f=>byP[f.project]=(byP[f.project]||0)+1);
+    if(!targets.length){alert('No other item in this category offers "'+op.label+'".');return}
+    const ok=el('input',{type:'checkbox'}),go=el('button',{style:'background:var(--bad);color:#fff',text:'Apply to '+targets.length+' items',disabled:true}),no=el('button',{class:'alt',text:'Cancel'});
+    ok.onchange=()=>go.disabled=!ok.checked;
+    const li=t=>el('li',{text:t,style:'margin:4px 0'});
+    const box=el('div',{class:'card',style:'background:var(--card);padding:20px;border-radius:10px;max-width:640px;width:92vw;max-height:88vh;overflow:auto;border:2px solid var(--bad)'},
+      el('h2',{class:'danger',text:'Warning: apply one choice to many items'}),
+      el('div',{text:'You are about to give the choice "'+op.label+'", taken from "'+src.title+'", to '+targets.length+' more item(s) in "'+label+'". Projects: '+Object.entries(byP).map(([p,n])=>p+' ('+n+')').join(', ')+'.'
+        +(skipped?' '+skipped+' item(s) do not offer this option and stay as they are.':'')+(replaced?' '+replaced+' item(s) already have a different choice, which will be replaced.':'')}),
+      el('ul',{style:'margin:10px 0 10px 18px'},
+        li('You have not looked at these items one by one. They can differ from the first one in ways that make this choice wrong for them.'),
+        li('Nothing is changed yet: every item becomes part of Review & apply, which plans first. With this many items the plan can contain hundreds of changes that are hard to read properly.'),
+        ...(op.side==='gcp'?[li('This option changes GCP itself. Deleting or overwriting resources cannot be undone, and deleted data is gone.')]:[]),
+        ...(op.destructive?[li('This option is marked destructive'+(op.note?': '+op.note:'')+'.')]:[]),
+        ...(op.side==='terraform'?[li('Terraform code is written for each item by Claude. Check the diff of every one before you approve: a mistake in one resource can break the whole apply.')]:[]),
+        li('Filter by project or category first if you only mean some of them. This applies to what is listed in this category right now.')),
+      el('label',{class:'row'},ok,' I understand the risks and have checked that this choice is right for all of them'),
+      el('div',{style:'display:flex;gap:8px;justify-content:flex-end;margin-top:14px'},no,go));
+    const ov=el('div',{style:'position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:60'},box);document.body.append(ov);no.focus();
+    no.onclick=()=>ov.remove();
+    go.onclick=()=>{targets.forEach(f=>{const t=st(f);t.option=op.key;if(op.edit)t.edits=st(src).edits});save();ov.remove();render();count()}};
+  return bar}
+const more=(label,full)=>el('details',{style:'margin:2px 0'},el('summary',{style:'cursor:pointer;color:var(--acc)',text:label}),el('pre',{text:full,style:'white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto;font-size:12px'}));
+function noteEl(i){
+  const t=i.text||'';
+  if(t.startsWith('SKIPPED in ')){const k=t.indexOf('report: ');
+    const bl=i.bullets||(k>0?t.slice(k+8).replace(/\.$/,'').split('; ').filter(Boolean).map(x=>({text:x,full:''})):null);
+    if(k>0&&bl)return el('div',{style:'margin:0 0 8px'},el('b',{class:'danger',text:t.slice(0,k+7)}),el('ul',{style:'margin:4px 0 0 18px'},...bl.map(x=>el('li',{},x.full?more(x.text,x.full):x.text))))}
+  return el('div',{text:t,style:'margin:0 0 6px'})}
+function errEl(p){
+  const raw=p.error||'',parts=raw.split(/Error: /).map(x=>x.trim()).filter(Boolean),c=el('div',{class:'card'},el('b',{class:'danger',text:p.project+' could not be scanned'+(parts.length>1?':':': ')}));
+  if(parts.length<=1){c.append(raw);return c}
+  c.append(el('ul',{style:'margin:6px 0 0 18px'},...parts.slice(0,40).map(x=>{const one=x.replace(/\s+/g,' ');return el('li',{},more(one.slice(0,170)+(one.length>170?'...':''),'Error: '+x))}),parts.length>40?el('li',{class:'mut',text:'and '+(parts.length-40)+' more'}):null));return c}
 function decisions(){return D.findings.filter(f=>st(f).option!=='leave').map(f=>{const s=st(f),o=f.options.find(x=>x.key===s.option)||{};
   return{id:f.id,project:f.project,option:s.option,edits:o.edit?s.edits:'',env_copies:o.copies?Object.entries(s.copies).filter(([e,c])=>c.on&&(f.env_copies||[]).some(x=>x.env===e)).map(([e,c])=>({env:e,name:c.name})):[]}})}
 function acks(){return D.findings.filter(f=>st(f).ack&&(!f.ack||f.ack.note!==st(f).note)).map(f=>({id:f.id,project:f.project,category:f.category,title:f.title,dhash:f.dhash,note:st(f).note||''}))}
 function unacks(){return D.findings.filter(f=>f.ack&&!st(f).ack).map(f=>({id:f.id,project:f.project}))}
-function count(){const a=D.findings.filter(f=>st(f).ack).length;document.getElementById('count').textContent=decisions().length+' chosen'+(a?', '+a+" don't ask again":'')}
-[fp,fc,q,sa].forEach(x=>x.addEventListener('input',render));
+let BARS=[];function count(){BARS.forEach(u=>u());const a=D.findings.filter(f=>st(f).ack).length;document.getElementById('count').textContent=decisions().length+' chosen'+(a?', '+a+" don't ask again":'')}
+[fp,q,sa].forEach(x=>x.addEventListener('input',render));
 const payload=()=>JSON.stringify({run_id:D.run_id,generated:D.generated,reviewer:me.value.trim(),decisions:decisions(),acknowledge:acks(),unacknowledge:unacks()},null,2);
 document.getElementById('dl').onclick=()=>{const a=el('a',{href:URL.createObjectURL(new Blob([payload()],{type:'application/json'})),download:'drift-decisions-'+D.run_id+'.json'});document.body.append(a);a.click();a.remove()};
 document.getElementById('cp').onclick=async()=>{try{await navigator.clipboard.writeText(payload());document.getElementById('cp').textContent='Copied'}catch(e){window.prompt('Copy:',payload())}};
@@ -142,19 +204,20 @@ if(ASK){document.getElementById('sr').style.display='';const sp=document.getElem
   const names=ASK.projects||[],boxes=names.map(n=>{const cb=el('input',{type:'checkbox'});cb.checked=!fp.value||fp.value===n;return {n,cb}});
   const all=el('input',{type:'checkbox'});all.checked=boxes.every(b=>b.cb.checked);all.onchange=()=>boxes.forEach(b=>b.cb.checked=all.checked);
   const st=el('div',{class:'mut',style:'margin-top:8px;min-height:1.4em'}),go=el('button',{text:'Scan selected'}),no=el('button',{class:'alt',text:'Cancel'});
-  const list=el('div',{style:'max-height:50vh;overflow:auto;margin:10px 0'},el('label',{class:'row'},all,el('b',{text:'Select all'})),...boxes.map(b=>el('label',{class:'row'},b.cb,b.n)));
+  const lg=el('pre',{style:'white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;font-size:12px;margin:6px 0 0'}),dt=el('details',{style:'margin-top:8px;display:none'},el('summary',{style:'cursor:pointer;color:var(--acc)',text:'Show command output'}),lg);
+  const list=el('div',{style:'max-height:50vh;overflow:auto;margin:10px 0'},el('label',{style:ROW},all,el('b',{text:'Select all'})),...boxes.map(b=>el('label',{style:ROW},b.cb,b.n)));
   const box=el('div',{class:'card',style:'background:var(--card);padding:18px;border-radius:10px;min-width:340px;max-width:90vw'},el('h3',{text:'Scan project(s)'}),
-    el('div',{class:'mut',text:'Only the ticked projects are scanned again (Terraform on master, GCP inventory, audit log); the others keep their last results. Nothing is changed in GCP or Terraform.'}),list,st,el('div',{style:'display:flex;gap:8px;justify-content:flex-end;margin-top:10px'},no,go));
+    el('div',{class:'mut',text:'Only the ticked projects are scanned again (Terraform on master, GCP inventory, audit log); the others keep their last results. Nothing is changed in GCP or Terraform.'}),list,st,dt,el('div',{style:'display:flex;gap:8px;justify-content:flex-end;margin-top:10px'},no,go));
   const ov=el('div',{style:'position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:50'},box);document.body.append(ov);
   no.onclick=()=>ov.remove();
   go.onclick=async()=>{const pick=boxes.filter(b=>b.cb.checked).map(b=>b.n);if(!pick.length){st.textContent='Tick at least one project.';return}
-    go.disabled=true;boxes.forEach(b=>b.cb.disabled=true);all.disabled=true;st.textContent='Starting...';
+    go.disabled=true;boxes.forEach(b=>b.cb.disabled=true);all.disabled=true;st.textContent='Starting...';dt.style.display='';lg.textContent='';
     const undo=()=>{go.disabled=false;boxes.forEach(b=>b.cb.disabled=false);all.disabled=false};
     try{if(!await authCheck('Scanning needs your Google sign-in.')){st.textContent='Sign in using the popup, then press Scan selected again.';undo();return}
       const j=await api('/scan',{projects:pick});let n=0,cur='';
       const t=setInterval(async()=>{try{const r=await fetch('/job?id='+j.job+'&since='+n,{headers:{'X-Ask-Token':ASK.token}});if(r.status===403||r.status===404){clearInterval(t);st.textContent='The server was restarted, so this scan was lost. Reload the page and try again.';return}
-        const v=await r.json();n=v.next;v.lines.forEach(l=>{if(l.startsWith('== Scanning '))cur=l.slice(12)});st.textContent=cur?'Scanning '+cur+' ('+(pick.indexOf(cur)+1)+' of '+pick.length+')... a few minutes each':'Starting...';
-        if(v.state==='scanned'){clearInterval(t);st.textContent='Done. Reloading...';location.reload()}else if(v.state==='failed'){clearInterval(t);st.textContent='Scan failed: '+(v.lines.filter(l=>l.startsWith('ERROR')).pop()||v.notes[0]||'see the server log');no.textContent='Close'}}catch(e){}},1500)
+        const v=await r.json();n=v.next;v.lines.forEach(l=>{if(l.startsWith('== Scanning '))cur=l.slice(12)});if(v.lines.length){lg.textContent=(lg.textContent+v.lines.join('\n')+'\n').slice(-200000);lg.scrollTop=lg.scrollHeight}st.textContent=cur?'Scanning '+cur+' ('+(pick.indexOf(cur)+1)+' of '+pick.length+')... a few minutes each':'Starting...';
+        if(v.state==='scanned'){clearInterval(t);st.textContent='Done. Reloading...';setTimeout(()=>location.reload(),dt.open?15000:600)}else if(v.state==='failed'){clearInterval(t);st.textContent='Scan failed: '+(v.lines.filter(l=>l.startsWith('ERROR')).pop()||v.notes[0]||'see the server log');no.textContent='Close'}}catch(e){}},1500)
     }catch(e){st.textContent=e.message;undo()}}}}
 if(ASK)document.getElementById('gear').style.display='';const rb=document.getElementById('rb'),OPT=D.groups||{},GN={add:'Add',edit:'Edit',remove:'Remove',ignore:"Ignore (don't ask again)"};
 rb.disabled=!ASK;if(!ASK)rb.title='Start the page with  python3 -m drift_guardian.review serve  to plan and apply from here';
@@ -220,10 +283,10 @@ const AUTHRE=/reauthenticat|invalid_grant|invalid_rapt|Invalid Credentials|HTTP 
 function authPopup(j,why){if(AUTHUP)return;AUTHUP=true;
   const ov=el('div',{id:'au'}),box=el('div',{class:'box'}),st=el('div'),msg=el('div',{class:'mut'}),go=el('button',{text:'Sign in now'}),later=el('button',{class:'alt',text:'Not now',onclick:()=>{AUTHUP=false;ov.remove()}});
   const row=(n,ok)=>el('div',{text:(ok?'OK   ':'NEEDS SIGN-IN   ')+n,class:ok?'':'danger'});
-  let cur=j;const draw=s=>{cur=s;if(s.gcloud&&s.adc&&!s.running){go.textContent='Sign in again anyway';msg.textContent='Both logins are valid right now, so nothing needs signing in. If it still fails, close this and retry, or sign in again anyway.'}st.replaceChildren(row('gcloud (acknowledged list, deletes, lookups)',s.gcloud),row('Application Default Credentials (terraform)',s.adc),...(s.url&&s.running?[el('div',{class:'mut'},'No window opened? ',el('a',{href:s.url,target:'_blank',text:'Open the Google sign-in page',style:'color:var(--acc)'}))]:[]))};
+  let cur=j;const draw=s=>{cur=s;if(s.gcloud&&s.adc&&!s.running){go.textContent='Sign in again anyway';msg.textContent='Both logins are valid right now, so nothing needs signing in. If it still fails, close this and retry, or sign in again anyway.'}st.replaceChildren(row('gcloud (acknowledged list, deletes, lookups)',s.gcloud),row('Application Default Credentials (terraform)',s.adc),...(s.why?Object.entries(s.why).filter(([k])=>!s[k]).map(([k,v])=>el('div',{class:'mut',text:'Why '+k+': '+v})):[]),...(s.url&&s.running?[el('div',{class:'mut'},'No window opened? ',el('a',{href:s.url,target:'_blank',text:'Open the Google sign-in page',style:'color:var(--acc)'}))]:[]))};
   box.append(el('h2',{text:'Google sign-in needed'}),el('div',{text:why||'Your gcloud login has expired.'}),st,msg,el('div',{class:'btns'},go,later));ov.append(box);document.body.append(ov);draw(j);
   go.onclick=async()=>{go.disabled=true;const forced=!!(cur.gcloud&&cur.adc);msg.textContent=forced?'Your logins are valid right now. Opening a fresh Google sign-in anyway; finish it in the browser tab that opens.':'A Google sign-in page should open in your browser. Finish signing in there; this window updates by itself.';
-    try{await fetch('/reauth',{method:'POST',headers:{'Content-Type':'application/json','X-Ask-Token':ASK.token},body:JSON.stringify({force:forced})})}catch(e){}
+    try{await fetch('/reauth',{method:'POST',headers:{'Content-Type':'application/json','X-Ask-Token':ASK.token},body:JSON.stringify({force:forced,gcloud:!!cur.gcloud,adc:!!cur.adc})})}catch(e){}
     const t=setInterval(async()=>{try{const s=await(await fetch('/auth',{headers:{'X-Ask-Token':ASK.token}})).json();draw(s);
       if(s.gcloud&&s.adc&&!s.running){clearInterval(t);msg.textContent='Signed in as '+(s.account||'you')+'. Reload the page to continue.';go.textContent='Reload page';go.disabled=false;go.onclick=()=>location.reload()}
       else if(!s.running&&s.msg){clearInterval(t);msg.textContent=s.msg;go.textContent='Try again';go.disabled=false;go.onclick=()=>{ov.remove();AUTHUP=false;authCheck('')}}}catch(e){}},2000)}}
@@ -232,7 +295,7 @@ if(ASK){authCheck('');if(D.ack_error&&AUTHRE.test(D.ack_error))authCheck('The sh
   if(D.projects.some(p=>AUTHRE.test(p.error||'')))authCheck('A project could not be scanned because the Google sign-in is no longer valid.');
   let lastAuth=Date.now();document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-lastAuth>60000){lastAuth=Date.now();authCheck('')}});setInterval(()=>{if(!document.hidden){lastAuth=Date.now();authCheck('')}},300000)}
 rb.onclick=openReview;
-document.getElementById('foot').append(el('div',{text:D.footer}));render();
+render();
 </script></body></html>"""
 
 

@@ -1,5 +1,6 @@
 """Attribute drift to a principal using GCP Admin Activity audit logs (writes only)."""
 import json, re, subprocess
+from . import trace
 
 # Google-managed robots (GKE, Compute, Cloud Build, ...) create and change things as part of normal operation: never a person's change
 GOOGLE_MANAGED = re.compile(r"(@container-engine-robot|@gcp-sa-[a-z0-9-]+|@compute-system|@cloudservices|@cloudbuild|@serverless-robot-prod|@dataflow-service-producer-prod|@gae-api-prod|@cloud-ml)\.?(iam\.)?gserviceaccount\.com$|@cloudservices\.gserviceaccount\.com$")
@@ -13,7 +14,7 @@ def fetch(project, lookback_days, gcloud="gcloud", limit=2000, env=None):
     # exclude Kubernetes control-plane noise server-side, or it fills the limit and pushes real changes out
     flt = ('logName="projects/%s/logs/cloudaudit.googleapis.com%%2Factivity" AND timestamp>="%s" '
            'AND NOT protoPayload.authenticationInfo.principalEmail:"system:" AND NOT protoPayload.methodName:"io.k8s"') % (project, since)
-    r = subprocess.run([gcloud, "logging", "read", flt, "--project=" + project, "--limit=%d" % limit, "--format=json"],
+    r = trace.run([gcloud, "logging", "read", flt, "--project=" + project, "--limit=%d" % limit, "--format=json"],
                        capture_output=True, text=True, timeout=300, env=env)
     if r.returncode:
         raise RuntimeError("gcloud logging read failed (run `gcloud auth login`?): " + r.stderr.strip()[:300])

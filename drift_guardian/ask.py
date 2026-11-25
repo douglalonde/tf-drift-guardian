@@ -48,11 +48,55 @@ def newest_report():
     return js[-1] if js else None
 
 
+def footer_items(doc):
+    """Per-project notes for the page's footer. Reports saved before notes were kept per project only have one long text: split it at the start of each project's note,
+    keeping the newest of any repeated ones (a rescan appends its notes again)."""
+    import re
+    if doc.get("footer_items") is not None: return doc["footer_items"]
+    names = sorted({p["project"] for p in doc.get("projects", [])}, key=len, reverse=True)
+    if not names: return None
+    alt = "|".join(re.escape(n) for n in names)
+    pat = re.compile(r"(?=(?:SKIPPED in (?:%s): )|(?:(?:%s): (?:only the kinds|stopped Cloud SQL))|(?:Not compared: )|(?:Rescanned [^:]*: ))" % (alt, alt))
+    out, seen = [], {}
+    for part in pat.split(doc.get("footer") or ""):
+        t = re.sub(r"^Rescanned [^:]*: ", "", part.strip())
+        if not t: continue
+        m = re.match(r"(?:SKIPPED in )?(%s):" % alt, t)
+        item = {"project": m.group(1) if m else None, "text": t}
+        k = (item["project"], t.split(":")[0] if item["project"] is None else ("skip" if t.startswith("SKIPPED") else "stopped" if "stopped Cloud SQL" in t[:80] else "base"))
+        if k in seen: out[seen[k]] = item
+        else: seen[k] = len(out); out.append(item)
+    return out
+
+
+_POS_CACHE = {}
+
+
+def with_positions(doc):
+    """Reports saved before findings carried their place in the Terraform files: read it from each project's folder now."""
+    import re, time
+    from . import review
+    tfdirs = {p["project"]: p.get("tfdir") for p in doc.get("projects", [])}
+    out = []
+    for f in doc.get("findings", []):
+        if f.get("src") or not f.get("address") or f.get("stack"):
+            out.append(f); continue
+        d = tfdirs.get(f.get("project"))
+        if d and os.path.isdir(d):
+            hit = _POS_CACHE.get(d)
+            if not hit or time.time() - hit[0] > 120: hit = _POS_CACHE[d] = (time.time(), review.tf_positions(d))
+            pos = hit[1].get(re.sub(r"\[[^\]]*\]$", "", f["address"]))
+            if pos: f = dict(f, src=pos)
+        out.append(f)
+    return dict(doc, findings=out)
+
+
 def _only_configured(doc):
     """A project removed in Setup disappears from the report too (older reports still list it)."""
     names = {p.get("project") for p in webconfig.read().get("projects", [])}
-    if not names: return doc
-    return dict(doc, projects=[p for p in doc["projects"] if p["project"] in names], findings=[f for f in doc["findings"] if f.get("project") in names])
+    doc = with_positions(doc)
+    if not names: return dict(doc, footer_items=footer_items(doc))
+    return dict(doc, footer_items=footer_items(doc), projects=[p for p in doc["projects"] if p["project"] in names], findings=[f for f in doc["findings"] if f.get("project") in names])
 
 
 def _repo_thread(job, cfg, url, branch):
@@ -74,7 +118,7 @@ def _report_thread(job, projects=None):
         bad = 0
         for p in (projects or [None]):
             if p: job.log("== Scanning %s" % p)
-            rc, _ = runner.stream(job, base + (["--project", p, "--merge"] if p else []), cwd, dict(os.environ), 3600)
+            rc, _ = runner.stream(job, base + (["--project", p, "--merge"] if p else []), cwd, dict(os.environ, DRIFT_TRACE="1", PYTHONUNBUFFERED="1"), 3600)
             if rc not in (0, 1): bad += 1; job.log("ERROR: the scan of %s stopped unexpectedly (exit %s)" % (p or "all projects", rc))
         job.state = "failed" if bad else "scanned"
     except Exception as e:
@@ -130,6 +174,11 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
                 j = runner.JOBS.get((q.get("id") or [""])[0])
                 if not j: return self._send(404, json.dumps({"error": "unknown job"}))
                 return self._send(200, json.dumps(j.view(int((q.get("since") or ["0"])[0]))))
+            if self.path.split("?")[0] == "/setup/tools":
+                if not authorized(self.headers, self.server.server_port, token):
+                    return self._send(403, json.dumps({"error": "forbidden"}))
+                found = webconfig.autodetect()
+                return self._send(200, json.dumps({"tools": config.tools_status(webconfig.read()), "found": found}))
             if self.path.split("?")[0] == "/setup/gcp":
                 if not authorized(self.headers, self.server.server_port, token):
                     return self._send(403, json.dumps({"error": "forbidden"}))
@@ -143,7 +192,7 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
                 self.send_response(302); self.send_header("Location", "/setup"); self.end_headers(); return
             self._send(200, htmlreport.render(done.annotate(acks.annotate(_only_configured(json.load(open(cur()))))), ask={"token": token, "projects": [p.get("project") for p in webconfig.read().get("projects", []) if p.get("enabled", True) is not False]}), "text/html")
         def do_POST(self):
-            if self.path not in ("/ask", "/ack", "/plan", "/apply", "/delete", "/reauth", "/who", "/setup/save", "/setup/scan", "/scan") or not authorized(self.headers, self.server.server_port, token):
+            if self.path not in ("/ask", "/ack", "/plan", "/apply", "/delete", "/reauth", "/who", "/setup/tool", "/setup/save", "/setup/scan", "/scan") or not authorized(self.headers, self.server.server_port, token):
                 return self._send(403, json.dumps({"error": "forbidden"}))
             try:
                 n = int(self.headers.get("Content-Length", "0"))
@@ -166,10 +215,15 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
                     else: target, args = _repo_thread, (j, cfg, str(q.get("repo_url", "")), str(q.get("branch", "master")))
                     threading.Thread(target=target, args=args, daemon=True).start()
                     return self._send(200, json.dumps({"job": j.id}))
+                if self.path == "/setup/tool":
+                    r = webconfig.set_tool(str(q.get("name", "")), q.get("path"))
+                    cfg.pop(r["name"] + "_bin", None)
+                    return self._send(200, json.dumps(dict(r, tools=config.tools_status(webconfig.read()))))
                 if self.path == "/who":
                     return self._send(200, json.dumps(who_made(json.load(open(cur())), str(q.get("id", "")), run)))
                 if self.path == "/reauth":
-                    auth.start_reauth(force=bool(q.get("force")))
+                    page = {"gcloud": bool(q["gcloud"]), "adc": bool(q["adc"])} if "gcloud" in q and "adc" in q else None        # what the page already found out
+                    auth.start_reauth(force=bool(q.get("force")), now=page)
                     return self._send(200, json.dumps({"ok": True}))
                 if self.path == "/plan":     # confirm page: record the ignores, then plan the ticked items
                     st = auth.check()
@@ -199,6 +253,7 @@ def make_server(cfg, doc_path, port=8765, run=subprocess.run):
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)[:400]}))
 
+    threading.Thread(target=lambda: webconfig.autodetect(), daemon=True).start()      # first run: find the tools that are not on PATH
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
     srv.token = token
     return srv

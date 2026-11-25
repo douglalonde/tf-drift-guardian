@@ -8,11 +8,11 @@ from . import codegen
 # what each option means to the reviewer on the confirm page
 GROUP = {"add": "add", "edit_add": "add", "create_tf": "add", "create_tf_gcp": "add", "apply": "add",
          "tf_to_gcp": "edit", "gcp_to_tf": "edit", "match_ref_tf": "edit", "match_ref_gcp": "edit",
-         "remove": "remove", "remove_tf": "remove"}
+         "remove": "remove", "remove_tf": "remove", "comment_tf": "remove"}
 # what each option does and to WHICH system (shown on the confirm page)
 WHAT = {"add": "Add to Terraform", "edit_add": "Add to Terraform (edited)", "create_tf": "Add to Terraform", "create_tf_gcp": "Add to Terraform and GCP", "apply": "Add to GCP",
         "tf_to_gcp": "Edit Terraform", "gcp_to_tf": "Edit GCP", "match_ref_tf": "Edit Terraform", "match_ref_gcp": "Edit Terraform and GCP",
-        "remove": "Remove from GCP", "remove_tf": "Remove from Terraform"}
+        "remove": "Remove from GCP", "remove_tf": "Remove from Terraform", "comment_tf": "Comment out in Terraform"}
 NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -55,9 +55,17 @@ def tasks_and_steps(f, d):
     elif o in ("gcp_to_tf", "apply"):
         gcp.append({"kind": "target", "project": f["project"], "address": f["address"],
                     "desc": ("Update GCP to match Terraform: " if o == "gcp_to_tf" else "Create in GCP: ") + f["address"]})
-    elif o == "remove_tf":
-        tf.append("Remove %s from Terraform: delete its resource block. If it is in the state because it was deleted from GCP outside Terraform, add a `removed` block with "
-                  "lifecycle { destroy = false } (if the Terraform version supports it) so that nothing is destroyed.\nContext:\n%s" % (plain(f), f["details"]))
+    elif o in ("remove_tf", "comment_tf"):
+        verb = "Remove %s from Terraform: delete its resource block" if o == "remove_tf" else \
+               ("Comment out %s in Terraform: keep its resource block in the file but turn every line of it into a comment (prefix each line with `# `, do not delete any of it), "
+                "with one comment line above it saying it was commented out by the drift review and why")
+        if f.get("category") == "stopped_db":
+            t = (verb % plain(f) + ". The instance still exists in GCP and is stopped: after this change the next apply WILL DESTROY the instance and all its data. The reviewer has been told this; "
+                 "do not add a `removed` block and do not change `deletion_protection` (if the block sets it to true, leave it and say so in your reply: the destroy will be blocked until it is turned off).\nContext:\n%s" % f["details"])
+        else:
+            t = (verb % plain(f) + ". If it is in the state because it was deleted from GCP outside Terraform, add a `removed` block with "
+                 "lifecycle { destroy = false } (if the Terraform version supports it) so that nothing is destroyed. That `removed` block stays live code, only the resource block is commented out.\nContext:\n%s" % f["details"])
+        tf.append(t)
     elif o in ("create_tf", "create_tf_gcp"):
         c, bad = _copies(f, d, o); tf += c; notes += bad
         if o == "create_tf_gcp" and c:

@@ -7,8 +7,8 @@ SENSITIVE = re.compile(r"(password|secret|token|credential|private|api_?key|pass
 VOLATILE = {"id", "self_link", "etag", "creation_timestamp", "fingerprint", "project_number", "unique_id", "email", "timeouts", "self_link_with_id",
             "label_fingerprint", "effective_labels", "terraform_labels", "create_time", "update_time", "tags_fingerprint", "numeric_id"}
 
-CAT = {"new_in_gcp": "In GCP, not in Terraform", "changed": "In both, but different", "missing_in_gcp": "In Terraform, not in GCP",
-       "env_copy_missing": "Missing dev / qa / qp copy", "env_copy_differs": "dev / qa / qp copies that differ"}
+CAT = {"new_in_gcp": "In GCP, not in Terraform", "changed": "Terraform differs from GCP", "missing_in_gcp": "In Terraform, not in GCP",
+       "stopped_db": "Stopped Cloud SQL instances", "env_copy_missing": "Missing dev / qa / qp copy", "env_copy_differs": "dev / qa / qp copies that differ"}
 
 
 STACK = re.compile(r"^([A-Za-z0-9_.-]+):")
@@ -50,6 +50,28 @@ def last_modified(short, events):
         if who and not who.startswith("system:") and not _READ.search(meth) and pat.search(p.get("resourceName") or ""):
             return {"who": who, "when": e.get("timestamp"), "method": meth}
     return None
+
+
+def stopped_findings(project, instances, resources, existing_ids=()):
+    """One finding per stopped Cloud SQL instance, offering to remove it. Removing it from Terraform (or commenting it out) makes the next apply destroy it."""
+    out = []
+    for i in instances:
+        n = i["name"]
+        addr = next((r.get("address") for r in resources if r.get("type") == "google_sql_database_instance" and n.lower() in inventory.tf_names(r)), None)
+        asset = {"assetType": "sqladmin.googleapis.com/Instance", "name": "//sqladmin.googleapis.com/projects/%s/instances/%s" % (project, n), "displayName": n}
+        det = ("Cloud SQL instance %s (%s, %s, %s) is STOPPED (activation policy NEVER). It is not serving anything, Terraform cannot read its databases and users, "
+               "and its disk (%s GB) is still billed. %s%s" % (n, i.get("version"), i.get("tier"), i.get("region"), i.get("disk_gb"),
+               "Deletion protection is ON, so a destroy is blocked until it is turned off. " if i.get("protected") else "",
+               ("It is declared in Terraform as %s." % addr) if addr else "It is not in Terraform."))
+        o = []
+        if addr:
+            o += [opt("remove_tf", "Remove it from Terraform (the next apply destroys the instance)", "terraform", destructive=True, note="Apply deletes the instance and ALL its data. Take a backup first."),
+                  opt("comment_tf", "Comment it out in Terraform (keep the code; the next apply destroys the instance)", "terraform", destructive=True, note="Apply deletes the instance and ALL its data. Take a backup first.")]
+        o += [opt("remove", "Delete the instance from GCP now", "gcp", destructive=True, note="Deletes the instance and ALL its data. Take a backup first (gcloud sql backups create --instance %s)." % n), LEAVE]
+        out.append({"id": fid(project, "stopped", n), "project": project, "category": "stopped_db", "title": "Cloud SQL instance %s (stopped)" % n, "name": n,
+                    "tf_type": "google_sql_database_instance", "address": addr, "asset": asset, "details": det,
+                    "delete_cmd": inventory.delete_command(asset, project), "options": o})
+    return out
 
 
 def who_rows(f, events, limit=12):
@@ -235,7 +257,8 @@ def build(project, parsed, assets, resources, events, tfdir=None, rel=None, env_
         F.append({"id": fid(project, "gone", addr), "project": project, "category": "missing_in_gcp", "title": addr, "address": addr, "tf_type": typ,
                   "details": why + "\n\n" + diff,
                   "options": [opt("apply", "Create it in GCP (targeted terraform apply)", "gcp", destructive=True, note="Runs a targeted terraform plan, then apply, from current master."),
-                              opt("remove_tf", "Remove it from Terraform", "terraform"), LEAVE]})
+                              opt("remove_tf", "Remove it from Terraform", "terraform"),
+                              opt("comment_tf", "Comment it out in Terraform (keep the code)", "terraform"), LEAVE]})
 
     # 4. missing dev / qa / qp copies of resources Terraform manages, and copies that differ
     if env_copies:

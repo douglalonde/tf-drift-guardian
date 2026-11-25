@@ -17,6 +17,7 @@ button{background:var(--acc);color:var(--onacc);border:0;border-radius:6px;paddi
 </style></head><body><div class="wrap">
 <h1>Setup</h1>
 <div class="mut" id="intro"></div>
+<h2>Tools</h2><div class="card" id="tools"><span class="mut">Checking the tools this app needs...</span></div>
 <h2 id="repo">Terraform repository</h2>
 <div class="card"><div class="mut">Enter a repository and the app lists the folders that contain Terraform and the GCP project each seems to deploy to. Tick the ones to add as projects.</div>
 <div class="grid"><div><label>Repository URL</label><input type="text" id="rurl" placeholder="git@bitbucket.org:org/repo.git"></div><div><label>Branch</label><input type="text" id="rbr" value="master"></div></div>
@@ -71,6 +72,14 @@ $('save').onclick=async()=>{if(await doSave()&&!B.noreport)location.href='/'};
 $('savescan').onclick=async()=>{if(!await doSave())return;const lg=$('log');lg.style.display='';lg.textContent='';try{const {job}=await api('/scan');const j=await poll(job,lg,s=>s!=='scanning');
   if(j.state==='scanned'){$('msg').className='ok';$('msg').textContent='Scan finished.';location.href='/'}else{$('msg').className='danger';$('msg').textContent='The scan failed: read the log.'}}catch(e){$('msg').className='danger';$('msg').textContent=String(e.message||e)}};
 (async()=>{try{const r=await fetch('/setup/gcp',{headers:{'X-Ask-Token':T}});const j=await r.json();if(!r.ok)throw new Error(j.error);const dl=$('gcpl');j.projects.forEach(p=>dl.append(el('option',{value:p.id,label:p.name})));$('gcpmsg').textContent=j.projects.length+' GCP projects visible to your login (start typing to pick one).'}catch(e){$('gcpmsg').className='warn';$('gcpmsg').textContent='Could not list your GCP projects ('+String(e.message||e).slice(0,120)+'); type the project id by hand.'}})();
+function drawTools(list){const t=$('tools');t.replaceChildren(...list.map(x=>{
+  const inp=el('input',{type:'text',value:x.how==='config'?(x.path||''):'',placeholder:x.path?'type a different full path to use another copy':'/full/path/to/'+x.name,style:'flex:1;min-width:240px'}),
+    msg=el('span',{class:'mut'}),btn=el('button',{class:'alt',text:'Use this path'});
+  btn.onclick=async()=>{msg.className='mut';msg.textContent='Checking...';try{const j=await api('/setup/tool',{name:x.name,path:inp.value});drawTools(j.tools);
+      const m=$('tools').querySelector('[data-t="'+x.name+'"] .tm');if(m){m.className='ok tm';m.textContent=inp.value.trim()?'saved ('+(j.version||'ok')+')':'forgotten; looking in the usual places again'}}catch(e){msg.className='danger';msg.textContent=String(e.message||e)}};
+  const st=x.path?el('span',{class:'ok',text:'found: '+x.path+'  ('+(x.how==='config'?'saved in config.json':x.how==='PATH'?'on your PATH':'in a standard install folder')+')'}):el('span',{class:x.needed?'danger':'warn',text:(x.needed?'NOT FOUND, required: ':'not found (optional): ')+x.why+'.'});
+  return el('div',{class:'cand','data-t':x.name},el('b',{text:x.name,style:'min-width:80px'}),st,el('span',{class:'tm'}),el('div',{class:'row',style:'flex-basis:100%'},inp,btn,msg))}))}
+(async()=>{try{const r=await fetch('/setup/tools',{headers:{'X-Ask-Token':T}});const j=await r.json();if(!r.ok)throw new Error(j.error);drawTools(j.tools);const f=Object.keys(j.found||{});if(f.length)$('tools').prepend(el('div',{class:'ok',text:'Found automatically and saved: '+f.map(n=>n+' ('+j.found[n]+')').join(', ')}))}catch(e){$('tools').textContent='Could not check the tools: '+(e.message||e)}})();
 draw();if(B.first&&!P.length)$('add').click();if(location.hash==='#repo'){$('repo').scrollIntoView();$('rurl').focus()}
 </script></body></html>"""
 

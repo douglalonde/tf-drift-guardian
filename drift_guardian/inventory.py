@@ -1,6 +1,7 @@
 """What really exists in a GCP project (Cloud Asset Inventory) and what Terraform manages (`terraform show -json`).
 Read-only: one `gcloud asset search-all-resources` and one `terraform show`. Nothing is created, changed or deleted."""
 import json, re, shlex, subprocess
+from . import trace
 
 # asset type -> (Terraform resource types, gcloud command that deletes it, or None when there is no safe generic command)
 # placeholders: {n} name, {p} project, {l} location, {c} parent cluster
@@ -56,7 +57,7 @@ def fetch_assets(project, gcloud="gcloud", env=None):
     """Raises on any failure: an inventory that could not be read is never read as 'nothing exists'."""
     cmd = [gcloud, "asset", "search-all-resources", "--scope=projects/%s" % project, "--asset-types=" + ",".join(ASSET_TYPES),
            "--page-size=500", "--format=json"]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
+    r = trace.run(cmd, capture_output=True, text=True, timeout=600, env=env)
     if r.returncode:
         raise RuntimeError("gcloud asset search-all-resources failed (Cloud Asset API off, no cloudasset.assets.searchAllResources "
                            "permission, or expired login): " + r.stderr.strip()[-300:])
@@ -113,7 +114,12 @@ def tf_resources(tfdir, terraform="terraform", env=None, show_file=None):
         if "resources" in doc:
             return _from_state(doc)
     else:
-        r = subprocess.run([terraform, "state", "pull"], cwd=tfdir, capture_output=True, text=True, timeout=600, env=env)
+        r = trace.run([terraform, "state", "pull"], cwd=tfdir, capture_output=True, text=True, timeout=600, env=env)
+        if r.returncode:
+            from . import terraform_local as tl      # a stale provider cache or backend setting from an earlier run: start the folder over once
+            if tl.needs_reinit(r.stdout + r.stderr):
+                tl.reinit(terraform, tfdir, env)
+                r = subprocess.run([terraform, "state", "pull"], cwd=tfdir, capture_output=True, text=True, timeout=600, env=env)
         if r.returncode:
             raise RuntimeError("terraform state pull failed: " + r.stderr.strip()[-300:])
         return _from_state(json.loads(r.stdout))
@@ -180,3 +186,16 @@ def delete_command(a, project):
         n = short(a.get("name")) if "@" in short(a.get("name")) else ((a.get("additionalAttributes") or {}).get("email") or n)
     m = re.search(r"/clusters/([^/]+)/", a.get("name", ""))
     return tmpl.format(n=shlex.quote(n), p=shlex.quote(project), l=shlex.quote(a.get("location") or ""), c=shlex.quote(m.group(1) if m else ""))
+
+
+def stopped_sql(project, gcloud="gcloud", env=None, run=trace.run):
+    """Cloud SQL instances that are stopped (activation policy NEVER). Raises when they cannot be listed: that is named as a gap, never read as 'none stopped'."""
+    r = run([gcloud, "sql", "instances", "list", "--project=" + project, "--format=json"], capture_output=True, text=True, timeout=120, env=env, stdin=subprocess.DEVNULL)
+    if r.returncode: raise RuntimeError("gcloud sql instances list failed: " + (r.stderr or r.stdout).strip()[-200:])
+    out = []
+    for d in json.loads(r.stdout or "[]"):
+        s = d.get("settings") or {}
+        if s.get("activationPolicy") == "NEVER":
+            out.append({"name": d.get("name"), "version": d.get("databaseVersion"), "tier": s.get("tier"), "region": d.get("region"), "state": d.get("state"),
+                        "disk_gb": s.get("dataDiskSizeGb"), "protected": bool(s.get("deletionProtectionEnabled"))})
+    return out

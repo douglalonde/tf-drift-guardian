@@ -244,3 +244,137 @@ class LocateDirTest(unittest.TestCase):
     def test_terraform_found_without_path(self):
         from drift_guardian import config
         self.assertTrue(config.tool({}, "terraform").endswith("terraform"))
+
+
+class ToolsTest(unittest.TestCase):
+    def test_lookup_order_and_status(self):
+        from drift_guardian import config
+        self.assertEqual(config.tool_where({"terraform_bin": "/x/terraform"}, "terraform"), ("/x/terraform", "config"))
+        self.assertEqual(config.tool_where({}, "no-such-tool-xyz"), (None, "not found"))
+        st = {t["name"]: t for t in config.tools_status({})}
+        self.assertEqual(set(st), {"git", "terraform", "gcloud", "claude"}); self.assertTrue(st["git"]["needed"]); self.assertFalse(st["claude"]["needed"])
+
+    def test_ensure_path_adds_existing_folders_only(self):
+        from drift_guardian import config
+        old = os.environ["PATH"]
+        try:
+            os.environ["PATH"] = "/usr/bin"; config.ensure_path()
+            for p in os.environ["PATH"].split(os.pathsep)[1:]: self.assertTrue(os.path.isdir(p))
+        finally: os.environ["PATH"] = old
+
+
+class SetToolTest(unittest.TestCase):
+    def setUp(self):
+        self.h = tempfile.mkdtemp(); os.environ["DRIFT_HOME"] = self.h
+        open(os.path.join(self.h, "config.json"), "w").write(json.dumps({"projects": []}))
+    def tearDown(self): os.environ.pop("DRIFT_HOME", None)
+
+    def test_saves_valid_path_and_every_lookup_uses_it(self):
+        from drift_guardian import webconfig, config
+        fake = os.path.join(self.h, "terraform"); open(fake, "w").write("#!/bin/sh\necho Terraform v9.9.9\n"); os.chmod(fake, 0o755)
+        r = webconfig.set_tool("terraform", fake)
+        self.assertEqual(r["version"], "Terraform v9.9.9"); self.assertEqual(json.load(open(os.path.join(self.h, "config.json")))["terraform_bin"], fake)
+        self.assertEqual(config.tool({}, "terraform"), fake); self.assertEqual(config.tool_where({}, "terraform"), (fake, "config"))
+        webconfig.set_tool("terraform", "")
+        self.assertNotIn("terraform_bin", json.load(open(os.path.join(self.h, "config.json"))))
+
+    def test_rejects_bad_paths_and_names(self):
+        from drift_guardian import webconfig
+        for n, p in (("terraform", "relative/terraform"), ("terraform", "/no/such/file"), ("rm", "/bin/rm"), ("git", self.h)):
+            with self.assertRaises(ValueError): webconfig.set_tool(n, p)
+
+
+class DiscoverTest(unittest.TestCase):
+    def test_finds_in_usual_folders_and_saves(self):
+        from drift_guardian import config, webconfig
+        home = tempfile.mkdtemp(); old = os.environ.get("HOME")
+        os.environ["HOME"] = home; os.environ["DRIFT_HOME"] = home
+        try:
+            d = os.path.join(home, ".tfenv", "bin"); os.makedirs(d)
+            f = os.path.join(d, "terraform"); open(f, "w").write("#!/bin/sh\necho Terraform v1.2.3\n"); os.chmod(f, 0o755)
+            self.assertEqual(config.discover("terraform", use_shell=False), f)
+            self.assertIsNone(config.discover("rm", use_shell=False))                    # only the known tools
+            open(os.path.join(home, "config.json"), "w").write(json.dumps({"projects": []}))
+            webconfig._AUTO["done"] = False
+            orig = config.tool_where
+            config.tool_where = lambda cfg, n: (None, "not found")                        # pretend nothing is on PATH
+            try: found = webconfig.autodetect(discover=lambda n: f if n == "terraform" else None)
+            finally: config.tool_where = orig
+            self.assertEqual(found, {"terraform": f}); self.assertEqual(json.load(open(os.path.join(home, "config.json")))["terraform_bin"], f)
+        finally:
+            os.environ["HOME"] = old; os.environ.pop("DRIFT_HOME", None); webconfig._AUTO["done"] = False
+
+
+class ReinitTest(unittest.TestCase):
+    def test_recognises_stale_init_errors(self):
+        from drift_guardian import terraform_local as tl
+        self.assertTrue(tl.needs_reinit("Changes to backend configurations require reinitialization. This allows"))
+        self.assertTrue(tl.needs_reinit("the cached package for registry.terraform.io/hashicorp/google 4.33.0 does not match any of the checksums recorded"))
+        self.assertFalse(tl.needs_reinit("Error: Error when reading SQL User: instance is not running"))
+
+
+class UnreadableTest(unittest.TestCase):
+    OUT = ('Error: Error when reading or editing SQLDatabase "projects/p/instances/db1/databases/appdb": googleapi: Error 403: The client is not authorized to make this request., notAuthorized\n\n\n'
+           'Error: Error when reading or editing SQL User "u@p.iam" in instance "rms": googleapi: Error 400: Invalid request since instance is not running., invalid\n\n  with google_sql_user.u,\n  on a.tf line 1\n')
+
+    def test_address_less_sql_database_is_resolved_or_the_scan_fails(self):
+        from drift_guardian import terraform_local as tl
+        got = tl.unreadable(self.OUT, lambda text: "google_sql_database.appdb")
+        self.assertEqual(set(got), {"google_sql_database.appdb", "google_sql_user.u"})
+        self.assertIn("not allowed", got["google_sql_database.appdb"]); self.assertIn("stopped", got["google_sql_user.u"])
+        self.assertIsNone(tl.unreadable(self.OUT))                                           # no way to find the address: never skipped silently
+        self.assertIsNone(tl.unreadable(self.OUT + "Error: something else broke\n\n  with x.y,\n"))
+
+
+class ScanEnvTest(unittest.TestCase):
+    def test_scanned_project_is_the_default_project(self):
+        from drift_guardian import terraform_local as tl
+        e = tl.scan_env({"project": "pr-x-merch"}, {"GOOGLE_PROJECT": "other", "A": "1"})
+        self.assertEqual(e["GOOGLE_PROJECT"], "pr-x-merch"); self.assertEqual(e["TF_IN_AUTOMATION"], "1"); self.assertEqual(e["A"], "1")
+        self.assertEqual(tl.scan_env({"project": "p-stack", "gcp_project": "real-proj"}, {})["GOOGLE_PROJECT"], "real-proj")
+
+
+class IamResolveTest(unittest.TestCase):
+    def test_iam_errors_without_an_address_are_resolved_from_the_state(self):
+        from drift_guardian import terraform_local as tl
+        err = ('Error: Error when reading or editing Resource "pubsub topic \\"projects/p/topics/t1\\"" with IAM Member: Role "roles/pubsub.publisher" Member "serviceAccount:x@p.iam": '
+               'Error retrieving IAM policy: googleapi: Error 403: User not authorized to perform this action., forbidden\n\n\n')
+        got = tl.unreadable(err, lambda text: ["google_pubsub_topic_iam_member.a", "google_pubsub_topic_iam_member.b"])
+        self.assertEqual(set(got), {"google_pubsub_topic_iam_member.a", "google_pubsub_topic_iam_member.b"})
+        self.assertIsNone(tl.unreadable(err))
+        m = tl.IAMRES.search(err.replace('\\"', '"')); self.assertEqual(m.groups(), ("topic", "t1", "Member", "roles/pubsub.publisher"))
+
+
+class SkipDetailTest(unittest.TestCase):
+    def test_full_error_text_is_kept_for_each_skipped_resource(self):
+        from drift_guardian import terraform_local as tl
+        out = ('Error: Error when reading or editing SQL User "u@p.iam" in instance "rms": googleapi: Error 400: Invalid request since instance is not running., invalid\n\n  with google_sql_user.u,\n  on a.tf line 1\n\n')
+        det = {}; got = tl.unreadable(out, None, det)
+        self.assertEqual(set(got), {"google_sql_user.u"}); self.assertIn("instance is not running", det["google_sql_user.u"]); self.assertTrue(det["google_sql_user.u"].startswith("Error: "))
+
+
+class ReauthFastTest(unittest.TestCase):
+    def test_signing_in_reuses_the_check_the_page_just_made(self):
+        import time
+        from drift_guardian import auth
+        calls = []
+        auth.LAST.update(at=time.time(), v={"gcloud": True, "adc": False}); auth.STATE.update(running=False, msg="", url="")
+        done = threading.Event()
+        def login(g, args, env): calls.append(args); done.set(); return 0, ""
+        def boom(*a, **k): raise AssertionError("must not run another check")
+        auth.start_reauth(run=boom, login=login)
+        self.assertTrue(done.wait(5)); self.assertEqual(calls, [["auth", "application-default", "login"]])      # only the broken login is signed in
+        time.sleep(0.2); auth.LAST.update(at=0, v=None)
+
+
+class ReauthReturnsAtOnceTest(unittest.TestCase):
+    def test_request_does_not_wait_for_any_check(self):
+        import time
+        from drift_guardian import auth
+        auth.STATE.update(running=False, msg="", url=""); auth.LAST.update(at=0, v=None)
+        started = threading.Event(); calls = []
+        def slow_run(*a, **k): time.sleep(2); raise RuntimeError("no check expected when the page says what is broken")
+        def login(g, args, env): calls.append(args); started.set(); return 0, ""
+        t = time.time(); auth.start_reauth(run=slow_run, now={"gcloud": True, "adc": False}, login=login); took = time.time() - t
+        self.assertLess(took, 0.5); self.assertTrue(started.wait(5)); self.assertEqual(calls, [["auth", "application-default", "login"]])
+        time.sleep(0.2)

@@ -65,6 +65,7 @@ def scan(cfg, proj, st, dry, plan_file=None, events_file=None):
         slack.post(tok, devops, "\n".join(lines))
 
 def main():
+    config.ensure_path()
     ap = argparse.ArgumentParser(); ap.add_argument("cmd", choices=["scan"]); ap.add_argument("--config")
     ap.add_argument("--dry-run", action="store_true"); ap.add_argument("--project")
     ap.add_argument("--plan-file"); ap.add_argument("--events-file")

@@ -86,6 +86,51 @@ def save(projects):
     return len(out)
 
 
+def _write(cfg):
+    p = path(); os.makedirs(os.path.dirname(p), exist_ok=True)
+    if os.path.exists(p): shutil.copy(p, p + ".bak-setup")
+    mode = os.stat(p).st_mode & 0o777 if os.path.exists(p) else 0o600
+    with open(p + ".tmp", "w") as f: json.dump(cfg, f, indent=2)
+    os.chmod(p + ".tmp", mode); os.replace(p + ".tmp", p)
+
+
+def set_tool(name, tool_path, run=subprocess.run):
+    """Remember where a tool is (top-level `<name>_bin` in config.json); an empty path forgets it. The path must be an executable file that answers --version.
+    -> {"name", "path", "version"}"""
+    if name not in {t[0] for t in config.TOOLS}: raise ValueError("unknown tool")
+    tool_path = os.path.expanduser(str(tool_path or "").strip()); cfg = read(); key = name + "_bin"; version = ""
+    if tool_path:
+        if not os.path.isabs(tool_path) or not os.path.isfile(tool_path) or not os.access(tool_path, os.X_OK):
+            raise ValueError("%s is not an executable file (give the full path, for example /opt/homebrew/bin/%s)" % (tool_path, name))
+        try: r = run([tool_path, "--version"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        except Exception as e: raise ValueError("could not run %s --version: %s" % (tool_path, e))
+        if r.returncode: raise ValueError("%s --version failed: %s" % (tool_path, (r.stderr or r.stdout).strip()[:150]))
+        version = ((r.stdout or r.stderr).strip().splitlines() or [""])[0][:100]
+        cfg[key] = tool_path
+    else:
+        cfg.pop(key, None)
+    _write(cfg); config.ensure_path()
+    return {"name": name, "path": tool_path, "version": version}
+
+
+_AUTO = {"done": False}
+
+
+def autodetect(force=False, discover=config.discover):
+    """First run: for every tool the usual lookup cannot find, search further and remember what is found (saved as `<name>_bin` after checking it runs).
+    -> {name: path} of what was found and saved. Tools already known are left alone."""
+    if _AUTO["done"] and not force: return {}
+    found = {}
+    for n, _, _ in config.TOOLS:
+        if config.tool_where(read(), n)[0]: continue
+        p = discover(n)
+        if not p: continue
+        try: set_tool(n, p); found[n] = p
+        except ValueError: pass
+    _AUTO["done"] = True
+    return found
+
+
 def gcp_projects(gcloud, env, run=subprocess.run):
     r = run([gcloud, "projects", "list", "--format=json", "--limit=1000"], capture_output=True, text=True, timeout=90, env=env, stdin=subprocess.DEVNULL)
     if r.returncode: raise RuntimeError("gcloud projects list failed (sign in again?): " + (r.stderr or r.stdout).strip()[-200:])

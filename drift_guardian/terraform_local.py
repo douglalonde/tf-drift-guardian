@@ -1,10 +1,10 @@
 """Run checkout + init + plan locally in the app's OWN clone (never the user's working checkouts).
 Read-only toward GCP/TFE: init + plan only. Never apply."""
 import collections, json, os, re, shutil, subprocess
-from . import config
+from . import config, trace
 
 def _run(cmd, cwd, env=None, timeout=1800):
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+    return trace.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
 
 def ensure_clone(repo_url, branch, dest):
     if os.path.isdir(os.path.join(dest, ".git")):
@@ -139,15 +139,15 @@ def plan(cfg_proj, workdir_root, base_env=None, log_dir=None):
     if cfg_proj.get("tf_path") or cfg_proj.get("repo_url"):
         commit, tfdir = master_tree(cfg_proj, workdir_root)
         repinned = apply_pins(cfg_proj, tfdir)
-        need_init = repinned or not os.path.isdir(os.path.join(tfdir, ".terraform"))
+        need_init = repinned or not os.path.exists(os.path.join(tfdir, ".terraform", INIT_OK))      # an init that failed halfway leaves .terraform behind: do it again
     else:
         dest = os.path.join(workdir_root, cfg_proj["project"])
         commit = ensure_clone(cfg_proj["repo_url"], cfg_proj.get("branch", "master"), dest)
         tfdir = os.path.join(dest, cfg_proj.get("tf_dir", "core")); need_init = True
-    env = dict(base_env or os.environ, TF_IN_AUTOMATION="1")
+    env = scan_env(cfg_proj, base_env)
     if need_init:
         r = _run([tf, "init", "-input=false", "-no-color"] + (["-upgrade"] if cfg_proj.get("provider_pins") else []), tfdir, env)
-        if not r.returncode: record_pins(cfg_proj, tfdir)
+        if not r.returncode: record_pins(cfg_proj, tfdir); _mark_init(tfdir)
         if r.returncode:
             raise RuntimeError("terraform init failed (expired gcloud ADC? `gcloud auth application-default login`; "
                                "TFE? `terraform login`): " + r.stdout[-400:] + r.stderr[-400:])
@@ -155,40 +155,120 @@ def plan(cfg_proj, workdir_root, base_env=None, log_dir=None):
     args = [tf, "plan", "-input=false", "-no-color", "-detailed-exitcode", "-lock=false"]
     r = _run(args, tfdir, env)
     skipped = []
+    if r.returncode == 1 and needs_reinit(r.stdout + r.stderr):      # stale backend settings or provider cache from an earlier run: start the folder over once
+        reinit(tf, tfdir, env); r = _run(args, tfdir, env)
     if r.returncode == 1:
         out = r.stdout + r.stderr
-        bad = unreadable(out)
+        detail = {}
+        bad = unreadable(out, sql_database_resolver(tf, tfdir, env), detail)
         if bad is not None:   # every error was a tolerated per-resource refresh failure -> retry without those
             st = _run([tf, "state", "list"], tfdir, env)
             if st.returncode == 0:
                 keep = [a for a in st.stdout.split() if not any(a == b or a.startswith(b + "[") for b in bad)]
-                skipped = sorted(bad)
+                skipped = sorted("%s (%s)" % (a, why) for a, why in bad.items()); SKIP_DETAIL[cfg_proj.get("project", "")] = {a: detail.get(a, "") for a in bad}
                 r = _run(args + ["-target=" + a for a in keep], tfdir, env)
                 out = r.stdout + r.stderr
         if r.returncode == 1:
             if log_dir:
                 os.makedirs(log_dir, exist_ok=True)
                 open(os.path.join(log_dir, "last-failed-plan-%s.txt" % cfg_proj["project"]), "w").write(out)
-            raise RuntimeError("terraform plan failed: " + out[-600:])
+            raise RuntimeError("terraform plan failed: " + out[-6000:])
     return commit, r.stdout, skipped   # rc 0 = clean, 2 = changes/drift
 
-TOLERATED = ("instance is not running", "notAuthorized")
+INIT_OK = "drift-init-ok"
 
-def unreadable(out):
+
+def reinit(tf, tfdir, env):
+    """Start a Terraform folder over: remove .terraform and run init again (with -upgrade only when the provider files do not match the lock file)."""
+    shutil.rmtree(os.path.join(tfdir, ".terraform"), ignore_errors=True)
+    ri = _run([tf, "init", "-input=false", "-no-color", "-reconfigure"], tfdir, env)
+    if ri.returncode and "checksum" in (ri.stdout + ri.stderr): ri = _run([tf, "init", "-input=false", "-no-color", "-reconfigure", "-upgrade"], tfdir, env)
+    if ri.returncode: raise RuntimeError("terraform init (second try) failed: " + (ri.stdout + ri.stderr)[-500:])
+    _mark_init(tfdir)
+
+
+def scan_env(cfg_proj, base_env=None):
+    """Environment for a scan's Terraform: resources that name no `project` use the scanned GCP project (the provider reads GOOGLE_PROJECT), not whatever the shell has."""
+    return dict(base_env or os.environ, TF_IN_AUTOMATION="1", GOOGLE_PROJECT=cfg_proj.get("gcp_project") or cfg_proj.get("project") or "")
+
+
+def _mark_init(tfdir):
+    try: open(os.path.join(tfdir, ".terraform", INIT_OK), "w").write("ok\n")
+    except OSError: pass
+
+
+def needs_reinit(out):
+    """True when a plan failed only because the folder was initialised with other backend settings or other provider files."""
+    return bool(re.search(r"require reinitialization|-reconfigure|does not match any of the checksums|Inconsistent dependency lock file|Backend initialization required", out))
+
+
+TOLERATED = ("instance is not running", "notAuthorized", "Error 403", "Access Denied", "PERMISSION_DENIED", "Permission denied")
+
+SQLDB = re.compile(r"instances/([^/\"]+)/databases/([^\"/\s]+)")
+
+
+SKIP_DETAIL = {}      # project -> {address: the provider's full error text} for the resources the last plan skipped
+
+
+def unreadable(out, resolve=None, detail=None):
     """Addresses whose refresh failed, but ONLY if every error in the output is a tolerated per-resource read failure.
-    Returns None if any other kind of error is present (then the scan must fail, not skip)."""
+    Some provider errors (a Cloud SQL database that cannot be read) name no resource: `resolve(error text)` may supply its address.
+    Returns None if any other kind of error is present or an address cannot be found (then the scan must fail, not skip)."""
     blocks = re.split(r"(?m)^[^\n]*Error: ", out)[1:]
     if not blocks:
         return None
-    addrs = []
+    addrs = {}
     for b in blocks:
-        if not any(t in b.split("\n\n")[0] for t in TOLERATED):
+        head = b.split("\n\n")[0]
+        if not b.startswith("Error when reading") or not any(t in head for t in TOLERATED):       # only a failed READ of one resource may be skipped
             return None
         m = re.search(r"\bwith (\S+),", b)
-        if not m:
+        a = m.group(1) if m else (resolve(head) if resolve else None)
+        if not a:
             return None
-        addrs.append(m.group(1))
-    return set(addrs)
+        why = ("its Cloud SQL instance is stopped, so Terraform cannot read it" if "not running" in head
+                    else "your account is not allowed to read it (403 permission denied)")
+        for x in ([a] if isinstance(a, str) else a):
+            addrs[x] = why
+            if detail is not None: detail.setdefault(x, ("Error: " + b.strip())[:6000])
+    return addrs
+
+
+IAMRES = re.compile(r'pubsub (topic|subscription) \\*"projects/[^/]+/(?:topics|subscriptions)/([^\\"/]+)\\*"[^\n]*?IAM (Binding|Member)[^\n]*?Role \\*"([^"\\]+)')
+
+
+def sql_database_resolver(tf, tfdir, env):
+    """-> function(error text) -> the Terraform address(es) of the resource a provider error names without saying which Terraform resource it is:
+    a Cloud SQL database ('SQLDatabase projects/P/instances/I/databases/D') or a Pub/Sub topic or subscription IAM binding / member, found in the state."""
+    cache = {}
+
+    def state():
+        if "res" not in cache:
+            r = _run([tf, "state", "pull"], tfdir, env)
+            try: cache["res"] = inventory_from_state(json.loads(r.stdout)) if r.returncode == 0 else []
+            except ValueError: cache["res"] = []
+        return cache["res"]
+
+    def resolve(text):
+        m = SQLDB.search(text or "")
+        if m:
+            for x in state():
+                v = x.get("values") or {}
+                if x["type"] == "google_sql_database" and v.get("name") == m.group(2) and v.get("instance") == m.group(1): return x["address"]
+            return None
+        m = IAMRES.search((text or "").replace('\\"', '"'))
+        if m:
+            kind, name, how, role = m.groups()
+            hits = [x["address"] for x in state() if x["type"].startswith("google_pubsub_%s_iam" % kind) and (x.get("values") or {}).get("role") == role
+                    and ((x.get("values") or {}).get(kind) or "").split("/")[-1] == name]
+            return hits or None          # every binding/member of that role on that topic: skipping a few too many is safe, skipping too few is not
+        return None
+    return resolve
+
+
+def inventory_from_state(doc):
+    from . import inventory
+    return inventory._from_state(doc)
 
 
 def known_blob(cfg_proj, base_env=None, workdir_root=None):
@@ -196,7 +276,7 @@ def known_blob(cfg_proj, base_env=None, workdir_root=None):
     already managed. Only works in tf_path mode. Raises if state cannot be read (never guess 'unmanaged')."""
     tf = cfg_proj.get("terraform_bin") or config.tool({}, "terraform")
     _, tfdir = master_tree(cfg_proj, workdir_root or os.path.join(os.environ.get("DRIFT_HOME") or os.path.expanduser("~/.drift-guardian"), "work"))      # the .tf files in master, matching the plan
-    r = _run([tf, "state", "pull"], tfdir, dict(base_env or os.environ, TF_IN_AUTOMATION="1"))
+    r = _run([tf, "state", "pull"], tfdir, scan_env(cfg_proj, base_env))
     if r.returncode:
         raise RuntimeError("terraform state pull failed: " + r.stderr[-300:])
     txt = [r.stdout]

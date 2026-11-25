@@ -9,7 +9,7 @@
 `report` only reads: terraform plan (of origin/master), the GCP Cloud Asset inventory and the audit log. `act` never changes GCP."""
 import argparse, datetime, glob, json, os, plistlib, subprocess, sys
 from zoneinfo import ZoneInfo
-from . import acks, act, analysis, config, describe, stacks, htmlreport, inventory, terraform_local
+from . import acks, act, analysis, config, describe, stacks, htmlreport, inventory, terraform_local, trace
 from .main import gather
 from .report import fmt_et
 
@@ -31,6 +31,7 @@ def reports_dir():
     d = os.path.join(config.home_dir(), "reports"); os.makedirs(d, exist_ok=True); return d
 
 
+_POS = __import__("re").compile(r'^[ \t]*resource[ \t]+"([^"]+)"[ \t]+"([^"]+)"', __import__("re").M)
 _BLOCK = __import__("re").compile(r'^[ \t]*resource[ \t]+"([A-Za-z0-9_]+)"[ \t]+"[^"]+"[ \t]*\{', __import__("re").M)
 
 
@@ -49,6 +50,33 @@ def tf_blocks(root):
                     depth += (txt[i] == "{") - (txt[i] == "}"); i += 1
                 out.append((m.group(1), os.path.relpath(os.path.join(dp, f), root), txt[m.end():i]))
     return out
+
+
+def tf_positions(root):
+    """{"type.label": [relative file, line]} for every resource block in the .tf files under root, files in name order: the order they are found in the code."""
+    out = {}
+    for dp, dn, fn in os.walk(root):
+        dn[:] = sorted(d for d in dn if d not in (".terraform", ".git"))
+        for f in sorted(fn):
+            if not f.endswith(".tf"): continue
+            try: txt = open(os.path.join(dp, f), errors="ignore").read()
+            except OSError: continue
+            rel = os.path.relpath(os.path.join(dp, f), root)
+            for m in _POS.finditer(txt):
+                out.setdefault("%s.%s" % (m.group(1), m.group(2)), [rel, txt.count("\n", 0, m.start()) + 1])
+    return out
+
+
+def add_positions(F, roots):
+    """Give every finding about a Terraform resource its place in the code (src = [file, line]) so the page can list them in the order they appear in the files."""
+    import re
+    pos = [tf_positions(r) for r in roots if r and os.path.isdir(r)]
+    for f in F:
+        a = f.get("address")
+        if not a: continue
+        key = re.sub(r"\[[^\]]*\]$", "", a.split(":", 1)[1] if f.get("stack") and ":" in a else a)
+        for d in pos:
+            if key in d: f["src"] = d[key]; break
 
 
 def found_in(F, roots):
@@ -83,10 +111,11 @@ def collect(cfg, proj, fx=None):
     """One project's findings. `fx` = {plan, events, assets, tfshow} fixture files (tests, offline demo)."""
     fx = fx or {}
     res = {"project": proj["project"], "findings": [], "error": None, "meta": {}, "skipped": []}
+    trace.say("== %s: reading the Terraform plan, the GCP inventory, the audit log and the state" % proj["project"])
     try:
         lookback = (cfg.get("review") or {}).get("lookback_days", 30)
         c, src, parsed, skipped, events, _ = gather(cfg, proj, fx.get("plan"), fx.get("events"), lookback_days=lookback, unmanaged=False)
-        env = config.gcp_env(c)
+        env = dict(config.gcp_env(c), GOOGLE_PROJECT=proj.get("gcp_project") or proj["project"])      # resources that name no project use this one
         rel = None
         if fx.get("assets"):
             assets, resources, tfdir = json.load(open(fx["assets"])), inventory.tf_resources(None, show_file=fx["tfshow"]), None
@@ -110,8 +139,15 @@ def collect(cfg, proj, fx=None):
         extra = list((cfg.get("inventory") or {}).get("ignore", [])) + list(proj.get("ignore", []))
         F, meta = analysis.build(proj["project"], parsed, assets, resources, events, tfdir, rel, copies, extra, used)
         found_in(F, ([tfdir] if tfdir else []) + extra_roots + [os.path.expanduser(x) for x in proj.get("search_paths", [])])
+        add_positions(F, ([tfdir] if tfdir else []) + extra_roots)
         if fx and fx.get("assets") and not fx.get("get"): unread = 0          # offline fixtures: no API to ask
         else: unread = describe.attach(F, (fx or {}).get("get") or describe.http_get(scan_token(c)))
+        if not fx:      # stopped Cloud SQL instances: offer to remove them (a failed read is named in the footer, never read as 'none stopped')
+            try:
+                have = {f.get("name") for f in F if f["category"] == "new_in_gcp" and "sqladmin" in ((f.get("asset") or {}).get("assetType") or "")}
+                F += analysis.stopped_findings(proj["project"], [i for i in inventory.stopped_sql(proj["project"], config.tool(c, "gcloud"), env) if i["name"] not in have], resources)
+            except Exception as e:
+                res["stopped_note"] = str(e)[:200]
         analysis.add_last_modified(F, events, lookback)
         for f in F:
             if f.get("when"):
@@ -119,9 +155,10 @@ def collect(cfg, proj, fx=None):
                 except Exception: pass
         meta.update(src=src, env_copies=copies, skipped=skipped, lookback=lookback, details_unread=unread,
                     stacks=[{"name": s["name"], "status": s["status"], "note": s["note"]} for s in sres])
+        meta["skip_detail"] = dict(terraform_local.SKIP_DETAIL.get(proj["project"], {})) if skipped else {}
         res.update(findings=F, meta=meta, skipped=skipped)
     except Exception as e:   # name the gap, still report the other projects
-        res["error"] = str(e)[:500]
+        res["error"] = str(e)[:8000]
     return res
 
 
@@ -134,30 +171,42 @@ def stack_note(sts):
     return t + " For these roots only drift (changed outside Terraform) is checked, not unapplied code."
 
 
+def _note(pj, tx):
+    """A footer note with the project it belongs to; a skipped-resources note also carries one bullet per resource with the provider's full error."""
+    return {"project": pj["project"], "text": tx, "bullets": pj["bullets"]} if isinstance(pj, dict) else {"project": pj, "text": tx}
+
+
 def build_doc(cfg, only=None, fx=None, now=None):
     now = now or datetime.datetime.now(ET)
     projects = [p for p in cfg["projects"] if (not only and p.get("enabled", True) is not False) or p["project"] == only]
     results = [collect(cfg, p, fx) for p in projects]
-    foot = []
+    foot, items = [], []      # items: the same notes with the project each belongs to, so a page showing one project shows only its notes
     for r in results:
         m = r["meta"]
         if m:
             ex = ", ".join("%s x%d" % (k.split("/")[-1], v) for k, v in sorted(m["excluded"].items()))
-            foot.append("%s: only the kinds of resource this Terraform uses are compared: %d GCP resources of %d kinds against %d Terraform resources (source %s). "
+            items.append(r["project"]); foot.append("%s: only the kinds of resource this Terraform uses are compared: %d GCP resources of %d kinds against %d Terraform resources (source %s). "
                         "%sName convention seen: %s; dev/qa/qp copies %s.%s%s%s%s" % (
                 r["project"], m["assets_compared"], len(m["types"]), m["terraform_resources"], m["src"],
                 ("Left out because this Terraform never manages that kind: %s. " % ex) if ex else "",
                 m["convention"], "checked" if m["env_copies"] else "not checked (prod project)",
-                (" Not refreshed (skipped): " + ", ".join(m["skipped"]) + ".") if m["skipped"] else "",
+                "",
                 stack_note(m.get("stacks")),
                 (" Details could not be read from the API for %d resources (shown from the inventory only)." % m["details_unread"]) if m.get("details_unread") else "",
                 (" Kinds Terraform uses that the tool cannot compare with GCP: " + ", ".join(m["no_gcp_mapping"][:12]) + (" ..." if len(m["no_gcp_mapping"]) > 12 else "") + ".") if m["no_gcp_mapping"] else ""))
-    foot.append("Not compared: GCP resource types outside the list the tool knows, Secret Manager (always left alone), and objects GKE or Google create themselves. "
+    for r in results:
+        m = r["meta"]
+        if m and m.get("skipped"):
+            items.append(r["project"]); foot.append("SKIPPED in %s: %d resource(s) were not checked for drift because Terraform could not read them, so any change to them is not in this report: %s." % (r["project"], len(m["skipped"]), "; ".join(m["skipped"])))
+            items[-1] = {"project": r["project"], "bullets": [{"text": s, "full": (m.get("skip_detail") or {}).get(s.split(" (", 1)[0], "")} for s in m["skipped"]]}
+    for r in results:
+        if r.get("stopped_note"): items.append(r["project"]); foot.append("%s: stopped Cloud SQL instances could not be checked (%s)." % (r["project"], r["stopped_note"]))
+    items.append(None); foot.append("Not compared: GCP resource types outside the list the tool knows, Secret Manager (always left alone), and objects GKE or Google create themselves. "
                 "'Created by' is the audit-log principal, a correlation and not proof. Times are Eastern.")
     doc = {"run_id": now.strftime("%Y%m%d-%H%M"), "generated": now.strftime("%b %d, %Y %I:%M %p ET").replace(" 0", " "),
            "findings": [f for r in results for f in r["findings"]],
            "projects": [{"project": r["project"], "findings": len(r["findings"]), "error": r["error"], "tfdir": r["meta"].get("tfdir")} for r in results],
-           "footer": " ".join(foot), "reviewer": reviewer()}
+           "footer": " ".join(foot), "footer_items": [_note(pj, tx) for pj, tx in zip(items, foot)], "reviewer": reviewer()}
     return acks.annotate(doc)
 
 
@@ -169,6 +218,9 @@ def merge_doc(old, new, project):
     names = [p["project"] for p in old["projects"]]
     out["projects"] = [stamp if p["project"] == project and stamp else p for p in old["projects"]] + ([stamp] if stamp and project not in names else [])
     out["footer"] = ((old.get("footer") or "") + " Rescanned " + new["generated"] + ": " + (new.get("footer") or "")).strip()
+    keep = [i for i in (old.get("footer_items") or []) if i.get("project") != project and i.get("project") is not None]
+    gen = [i for i in (new.get("footer_items") or []) if i.get("project") is None] or [i for i in (old.get("footer_items") or []) if i.get("project") is None]
+    out["footer_items"] = keep + [i for i in (new.get("footer_items") or []) if i.get("project") == project] + gen
     return out
 
 
@@ -178,6 +230,9 @@ def cmd_report(a, cfg):
     if getattr(a, "merge", False) and a.project:      # rescan one project into the newest report
         prev = sorted(glob.glob(os.path.join(reports_dir(), "review-2*.json")))
         if prev: doc = merge_doc(json.load(open(prev[-1])), doc, a.project)
+        names = {p["project"] for p in cfg["projects"]}         # a project removed in Setup does not stay in the saved report
+        doc["projects"] = [p for p in doc["projects"] if p["project"] in names]; doc["findings"] = [f for f in doc["findings"] if f.get("project") in names]
+        doc["footer_items"] = [i for i in doc.get("footer_items") or [] if i.get("project") is None or i["project"] in names]
     d = reports_dir(); base = os.path.join(d, "review-%s" % doc["run_id"])
     json.dump(doc, open(base + ".json", "w"), indent=1)
     open(base + ".html", "w").write(htmlreport.render(doc))
@@ -186,7 +241,7 @@ def cmd_report(a, cfg):
         if os.path.lexists(latest): os.remove(latest)
         os.symlink(base + ".html", latest)
     except OSError: pass
-    n = sum(1 for f in doc["findings"] if not f.get("ack")); bad = [p for p in doc["projects"] if p["error"]]
+    n = sum(1 for f in doc["findings"] if not f.get("ack")); bad = [p for p in doc["projects"] if p["error"] and (not getattr(a, "merge", False) or p["project"] == a.project)]
     print("report: %s  (%d findings across %d projects; %d previously acknowledged are hidden)" % (base + ".html", n, len(doc["projects"]), doc.get("acknowledged", 0)))
     if doc.get("ack_error"): print("  WARNING: " + doc["ack_error"], file=sys.stderr)
     for p in bad: print("  [%s] NOT SCANNED: %s" % (p["project"], p["error"]), file=sys.stderr)
@@ -260,6 +315,7 @@ def cmd_unschedule():
 
 
 def main(argv=None):
+    config.ensure_path()
     ap = argparse.ArgumentParser(prog="drift_guardian.review"); ap.add_argument("--config")
     sp = ap.add_subparsers(dest="cmd", required=True)
     r = sp.add_parser("report"); r.add_argument("--project"); r.add_argument("--open", action="store_true"); r.add_argument("--quiet", action="store_true"); r.add_argument("--merge", action="store_true", help="with --project: put the result into the newest report instead of a one-project report")

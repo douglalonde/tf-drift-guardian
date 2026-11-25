@@ -201,7 +201,7 @@ class Build(unittest.TestCase):
         self.assertEqual([f["address"] for f in self.by["changed"]], ["google_project_iam_member.sa_pricing_sql"])
         self.assertEqual([o["key"] for o in self.by["changed"][0]["options"]], ["tf_to_gcp", "gcp_to_tf", "leave"])
         self.assertEqual(sorted(f["address"] for f in self.by["missing_in_gcp"]), ["google_compute_firewall.allow_x", "google_kms_key_ring.new"])
-        self.assertEqual([o["key"] for o in self.by["missing_in_gcp"][0]["options"]], ["apply", "remove_tf", "leave"])
+        self.assertEqual([o["key"] for o in self.by["missing_in_gcp"][0]["options"]], ["apply", "remove_tf", "comment_tf", "leave"])
     def test_missing_env_copy_and_differing_copies(self):
         m = self.by["env_copy_missing"]
         self.assertTrue(any(c["env"] == "qp" and c["name"] == "cache-qp" for f in m for c in f["env_copies"]))
@@ -444,3 +444,51 @@ class WhoRowsTest(unittest.TestCase):
         from drift_guardian import ask
         with self.assertRaises(ValueError): ask.who_made({"findings": [{"id": "1", "category": "env_copy_missing", "project": "p"}]}, "1")
         with self.assertRaises(ValueError): ask.who_made({"findings": []}, "nope")
+
+
+class StoppedDbTest(unittest.TestCase):
+    JSON = json.dumps([{"name": "rms-qp", "databaseVersion": "MYSQL_8_0", "region": "us-east1", "state": "RUNNABLE", "settings": {"tier": "db-n1-standard-2", "activationPolicy": "NEVER", "dataDiskSizeGb": "50", "deletionProtectionEnabled": True}},
+                       {"name": "live", "settings": {"activationPolicy": "ALWAYS"}}])
+
+    def test_lists_only_stopped_instances_and_never_reads_a_failure_as_none(self):
+        from drift_guardian import inventory
+        class R:  returncode = 0; stdout = StoppedDbTest.JSON; stderr = ""
+        got = inventory.stopped_sql("p", "g", None, run=lambda *a, **k: R)
+        self.assertEqual([i["name"] for i in got], ["rms-qp"]); self.assertTrue(got[0]["protected"])
+        class Bad:  returncode = 1; stdout = ""; stderr = "denied"
+        with self.assertRaises(RuntimeError): inventory.stopped_sql("p", "g", None, run=lambda *a, **k: Bad)
+
+    def test_findings_offer_removal_and_commenting_out(self):
+        from drift_guardian import analysis, act
+        inst = [{"name": "rms-qp", "version": "MYSQL_8_0", "tier": "t", "region": "r", "state": "RUNNABLE", "disk_gb": "50", "protected": True}]
+        res = [{"type": "google_sql_database_instance", "address": "google_sql_database_instance.rms_qp", "name": "rms_qp", "values": {"name": "rms-qp"}}]
+        f = analysis.stopped_findings("p", inst, res)[0]
+        self.assertEqual(f["category"], "stopped_db"); self.assertEqual([o["key"] for o in f["options"]], ["remove_tf", "comment_tf", "remove", "leave"])
+        self.assertIn("sql instances delete", f["delete_cmd"])
+        self.assertEqual([o["key"] for o in analysis.stopped_findings("p", inst, [])[0]["options"]], ["remove", "leave"])   # not in Terraform: only the GCP delete
+        tf, gcp, _ = act.tasks_and_steps(f, {"option": "comment_tf"})
+        self.assertIn("turn every line of it into a comment", tf[0]); self.assertIn("WILL DESTROY", tf[0]); self.assertIn("deletion_protection", tf[0])
+        tf2, _, _ = act.tasks_and_steps(f, {"option": "remove_tf"}); self.assertIn("delete its resource block", tf2[0])
+        self.assertEqual(act.GROUP["comment_tf"], "remove"); self.assertEqual(act.WHAT["comment_tf"], "Comment out in Terraform")
+
+
+class FooterItemsTest(unittest.TestCase):
+    def test_merge_keeps_notes_per_project(self):
+        from drift_guardian import review
+        old = {"findings": [], "projects": [{"project": "a"}, {"project": "b"}], "footer": "o", "footer_items": [{"project": "a", "text": "A old"}, {"project": "b", "text": "B old"}, {"project": None, "text": "general"}]}
+        new = {"findings": [], "projects": [{"project": "b"}], "generated": "g", "footer": "n", "footer_items": [{"project": "b", "text": "B new"}, {"project": None, "text": "general"}]}
+        m = review.merge_doc(old, new, "b")
+        self.assertEqual([(i["project"], i["text"]) for i in m["footer_items"]], [("a", "A old"), ("b", "B new"), (None, "general")])
+
+
+class FoundOrderTest(unittest.TestCase):
+    def test_positions_follow_file_order_and_findings_get_a_place(self):
+        from drift_guardian import review
+        d = tempfile.mkdtemp()
+        open(os.path.join(d, "b.tf"), "w").write('\nresource "google_x" "second" {\n}\nresource "google_x" "third" {\n}\n')
+        open(os.path.join(d, "a.tf"), "w").write('resource "google_x" "first" {\n}\n')
+        pos = review.tf_positions(d)
+        self.assertEqual(pos["google_x.first"], ["a.tf", 1]); self.assertEqual(pos["google_x.third"], ["b.tf", 4])
+        F = [{"address": 'google_x.second["k"]'}, {"address": "google_x.missing"}, {"title": "gcp only"}]
+        review.add_positions(F, [d])
+        self.assertEqual(F[0]["src"], ["b.tf", 2]); self.assertNotIn("src", F[1]); self.assertNotIn("src", F[2])
